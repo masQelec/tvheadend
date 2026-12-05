@@ -98,13 +98,12 @@ iptv_libav_thread(void *aux)
   iptv_libav_priv_t *la = aux;
   AVStream *in_stream, *out_stream;
   AVPacket pkt;
-  AVCodecContext *c;
   const AVCodec *codec;
   uint8_t *buf = NULL;
   AVDictionary *input_opts = NULL;
   int ret, i;
 
-  buf = malloc(WRITE_BUFFER_SIZE);
+  buf = av_malloc(WRITE_BUFFER_SIZE);
   if (buf == NULL)
     goto fail;
 
@@ -134,34 +133,31 @@ iptv_libav_thread(void *aux)
     goto fail;
   }
 
-  avformat_alloc_output_context2(&la->octx, NULL, "mpegts", NULL);
-  if (la->octx == NULL)
+  ret = avformat_alloc_output_context2(&la->octx, NULL, "mpegts", NULL);
+  if (ret < 0 || la->octx == NULL)
     goto fail;
   la->octx->pb = avio_alloc_context(buf, WRITE_BUFFER_SIZE, AVIO_FLAG_WRITE,
                                     la, NULL, iptv_libav_write_packet, NULL);
+  if (la->octx->pb == NULL)
+    goto fail;
+  buf = NULL; /* The AVIO context now owns the buffer. */
   la->octx->interrupt_callback.callback = iptv_libav_interrupt_callback;
   la->octx->interrupt_callback.opaque = la;
 
   for (i = 0; i < la->ictx->nb_streams; i++) {
     in_stream = la->ictx->streams[i];
     codec = avcodec_find_encoder(in_stream->codecpar->codec_id);
-    c = avcodec_alloc_context3(codec);
     out_stream = avformat_new_stream(la->octx, codec);
     if (out_stream == NULL) {
       tvherror(LS_IPTV, "libav: Failed allocating output stream");
-      avcodec_free_context(&c);
       goto fail;
     }
     ret = avcodec_parameters_copy(out_stream->codecpar, in_stream->codecpar);
     if (ret < 0) {
       tvherror(LS_IPTV, "libav: Failed to copy context from input to output stream codec context: %s", av_err2str(ret));
-      avcodec_free_context(&c);
       goto fail;
     }
     out_stream->codecpar->codec_tag = 0;
-    if (la->octx->oformat->flags & AVFMT_GLOBALHEADER)
-      c->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
-    avcodec_free_context(&c);
   }
 
   ret = avformat_write_header(la->octx, NULL);
@@ -201,7 +197,11 @@ unref:
 
 fail:
   av_dict_free(&input_opts);
-  free(buf);
+  if (la->octx && la->octx->pb) {
+    av_freep(&la->octx->pb->buffer);
+    avio_context_free(&la->octx->pb);
+  }
+  av_free(buf);
   return NULL;
 }
 
@@ -230,20 +230,44 @@ iptv_libav_start
     }
   }
 
-  tvh_mutex_init(&la->lock, NULL);
-  im->im_opaque = la;
+  if (tvh_mutex_init(&la->lock, NULL))
+    goto fail;
   la->url = raw;
   la->mux = im;
-  tvh_pipe(O_NONBLOCK, &la->pipe);
+  if (tvh_pipe(O_NONBLOCK, &la->pipe))
+    goto fail_mutex;
+  /* The IPTV poll layer treats descriptor zero as invalid. */
+  if (la->pipe.rd == 0) {
+    tvh_pipe_close(&la->pipe);
+    goto fail_mutex;
+  }
   im->mm_iptv_fd = la->pipe.rd;
-  iptv_input_fd_started(mi, im);
+  if (iptv_input_fd_started(mi, im))
+    goto fail_pipe;
   atomic_set(&la->running, 1);
   atomic_set(&la->pause, 0);
   sbuf_init(&la->sbuf);
-  tvh_thread_create(&la->thread, NULL, iptv_libav_thread, la, "libavinput");
+  im->im_opaque = la;
+  if (tvh_thread_create(&la->thread, NULL, iptv_libav_thread, la, "libavinput")) {
+    im->im_opaque = NULL;
+    atomic_set(&la->running, 0);
+    sbuf_free(&la->sbuf);
+    goto fail_pipe;
+  }
   if (raw[0])
     iptv_input_mux_started(mi, im, 1);
   return 0;
+
+fail_pipe:
+  /* Registration failure may already have closed the read descriptor. */
+  iptv_input_close_fds(mi, im);
+  close(la->pipe.wr);
+fail_mutex:
+  tvh_mutex_destroy(&la->lock);
+fail:
+  free(la->http_user_agent);
+  free(la);
+  return SM_CODE_TUNING_FAILED;
 }
 
 static void
@@ -252,6 +276,8 @@ iptv_libav_stop
 {
   iptv_libav_priv_t *la = im->im_opaque;
 
+  if (la == NULL)
+    return;
   atomic_set(&la->running, 0);
   im->im_opaque = NULL;
   tvh_thread_kill(la->thread, SIGUSR1);
@@ -262,6 +288,7 @@ iptv_libav_stop
   avformat_close_input(&la->ictx);
   avformat_free_context(la->octx);
   sbuf_free(&la->sbuf);
+  tvh_mutex_destroy(&la->lock);
   free(la->http_user_agent);
   free(la);
 }
