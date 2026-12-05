@@ -43,6 +43,8 @@ typedef struct {
   int http_input;
   int terminal_pending; /* protected by lock */
   int terminal_error;
+  int recovery_boundary; /* protected by lock; worker waits for acknowledgement */
+  int recovery_first_data; /* consumer-owned under lock */
   pthread_t thread;
   tvh_mutex_t lock;
   th_pipe_t pipe;
@@ -122,10 +124,9 @@ iptv_libav_io_end(iptv_libav_priv_t *la, int ret)
 /*
  *
  */
-static void *
-iptv_libav_thread(void *aux)
+static int
+iptv_libav_session(iptv_libav_priv_t *la, int *stable)
 {
-  iptv_libav_priv_t *la = aux;
   AVStream *in_stream, *out_stream;
   AVPacket pkt;
   const AVCodec *codec;
@@ -133,6 +134,9 @@ iptv_libav_thread(void *aux)
   AVDictionary *input_opts = NULL;
   int ret = AVERROR(ENOMEM), i;
   int trailer_ret;
+  int64_t first_packet = 0;
+
+  *stable = 0;
 
   buf = av_malloc(WRITE_BUFFER_SIZE);
   if (buf == NULL)
@@ -236,6 +240,10 @@ iptv_libav_thread(void *aux)
       tvherror(LS_IPTV, "libav: Error muxing packet: %s", av_err2str(ret));
       break;
     }
+    if (!first_packet)
+      first_packet = av_gettime_relative();
+    else if (av_gettime_relative() - first_packet >= 60000000LL)
+      *stable = 1;
 unref:
     av_packet_unref(&pkt);
   }
@@ -254,6 +262,70 @@ fail:
   avformat_close_input(&la->ictx);
   avformat_free_context(la->octx);
   la->octx = NULL;
+  return ret;
+}
+
+/* Do not replay finite content on EOF or retry authentication failures. */
+static int
+iptv_libav_retryable(int ret)
+{
+  return ret == AVERROR(ETIMEDOUT) || ret == AVERROR(EIO) ||
+         ret == AVERROR(ECONNRESET) || ret == AVERROR(ECONNREFUSED) ||
+         ret == AVERROR(ECONNABORTED) || ret == AVERROR(EPIPE) ||
+         ret == AVERROR(ENETDOWN) || ret == AVERROR(ENETUNREACH) ||
+         ret == AVERROR(EHOSTUNREACH) || ret == AVERROR_HTTP_SERVER_ERROR;
+}
+
+static void
+iptv_libav_wake(iptv_libav_priv_t *la)
+{
+  ssize_t written;
+  do {
+    written = write(la->pipe.wr, "", 1);
+  } while (written < 0 && errno == EINTR);
+  /* EAGAIN means the pipe is already readable. */
+}
+
+static void *
+iptv_libav_thread(void *aux)
+{
+  iptv_libav_priv_t *la = aux;
+  static const unsigned delays[] = { 0, 2, 5, 10, 20, 30 };
+  unsigned attempt = 0, delay;
+  int ret = AVERROR_EXIT, stable, pending;
+  int64_t until;
+
+  while (atomic_get(&la->running)) {
+    ret = iptv_libav_session(la, &stable);
+    if (!atomic_get(&la->running) || !la->http_input ||
+        !iptv_libav_retryable(ret))
+      break;
+    if (stable)
+      attempt = 0;
+    delay = delays[attempt];
+    if (attempt < ARRAY_SIZE(delays) - 1)
+      attempt++;
+    tvhinfo(LS_IPTV, "libav: transient input failure: %s; retry delay %u s",
+            av_err2str(ret), delay);
+
+    /* The old session is closed. Let the consumer drain its data and
+     * acknowledge the boundary before a new session can produce bytes. */
+    tvh_mutex_lock(&la->lock);
+    la->recovery_boundary = 1;
+    iptv_libav_wake(la);
+    tvh_mutex_unlock(&la->lock);
+    do {
+      tvh_mutex_lock(&la->lock);
+      pending = la->recovery_boundary;
+      tvh_mutex_unlock(&la->lock);
+      if (pending && atomic_get(&la->running))
+        tvh_usleep(100000);
+    } while (pending && atomic_get(&la->running));
+
+    until = av_gettime_relative() + (int64_t)delay * 1000000;
+    while (atomic_get(&la->running) && av_gettime_relative() < until)
+      tvh_usleep(100000);
+  }
 
   if (!atomic_get(&la->running))
     tvhdebug(LS_IPTV, "libav: input worker cancelled");
@@ -267,11 +339,7 @@ fail:
   if (atomic_get(&la->running)) {
     la->terminal_error = ret < 0 ? ret : AVERROR(EIO);
     la->terminal_pending = 1;
-    /* A full nonblocking pipe is already readable. */
-    ssize_t written;
-    do {
-      written = write(la->pipe.wr, "", 1);
-    } while (written < 0 && errno == EINTR);
+    iptv_libav_wake(la);
   }
   tvh_mutex_unlock(&la->lock);
   return NULL;
@@ -378,6 +446,22 @@ iptv_libav_read ( iptv_input_t *mi, iptv_mux_t *im )
   sbuf_append_from_sbuf(&im->mm_iptv_buffer, &la->sbuf);
   sbuf_reset(&la->sbuf, WRITE_BUFFER_SIZE * 2);
   if (read(la->pipe.rd, buf, sizeof(buf))) {};
+  if (la->recovery_boundary) {
+    /* Called with iptv_lock held, so PCR state and input buffer are
+     * exclusively owned by this consumer. Flush the old generation. */
+    iptv_input_recv_flush(im);
+    im->im_pcr = PTS_UNSET;
+    im->im_pcr_pid = MPEGTS_PID_NONE;
+    im->im_pcr_start = im->im_pcr_end = 0;
+    atomic_set(&la->pause, 0);
+    la->recovery_first_data = 1;
+    la->recovery_boundary = 0;
+  } else if (la->recovery_first_data && im->mm_iptv_buffer.sb_ptr >= 5*188) {
+    /* Reset continuity tracking on the first new generation of TS. */
+    iptv_input_recv_flush(im);
+    la->recovery_first_data = 0;
+    tvhinfo(LS_IPTV, "libav: recovery data received");
+  }
   if (la->terminal_pending) {
     /* This is an observation, not a stop/restart request. The core will
      * continue processing any buffered transport data normally. */
