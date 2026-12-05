@@ -81,6 +81,7 @@ typedef struct th_subscription {
   int ths_state;
 
   int ths_testing_error;
+  int ths_terminal;
 
   mtimer_t ths_remove_timer;
   mtimer_t ths_ca_check_timer;
@@ -157,6 +158,7 @@ void subscription_init(void);
 void subscription_done(void);
 
 void subscription_unsubscribe(th_subscription_t *s, int flags);
+void subscription_terminal_service(service_t *t, int reason);
 
 void subscription_set_weight(th_subscription_t *s, unsigned int weight);
 
