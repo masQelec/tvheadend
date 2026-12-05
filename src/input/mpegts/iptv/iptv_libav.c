@@ -18,6 +18,7 @@
  */
 
 #include "tvheadend.h"
+#include "config.h"
 #include "iptv_private.h"
 #include "libav.h"
 
@@ -32,6 +33,7 @@
 
 typedef struct {
   const char *url;
+  char *http_user_agent;
   iptv_mux_t *mux;
   int running;
   int pause;
@@ -99,13 +101,24 @@ iptv_libav_thread(void *aux)
   AVCodecContext *c;
   const AVCodec *codec;
   uint8_t *buf = NULL;
+  AVDictionary *input_opts = NULL;
   int ret, i;
 
   buf = malloc(WRITE_BUFFER_SIZE);
   if (buf == NULL)
     goto fail;
 
-  if ((ret = avformat_open_input(&la->ictx, la->url, 0, 0)) < 0) {
+  /* Use the configured HTTP client identity for HTTP(S) inputs. */
+  if (la->http_user_agent) {
+    ret = av_dict_set(&input_opts, "user_agent",
+                      la->http_user_agent, 0);
+    if (ret < 0)
+      goto fail;
+  }
+
+  ret = avformat_open_input(&la->ictx, la->url, NULL, &input_opts);
+  av_dict_free(&input_opts);
+  if (ret < 0) {
     tvherror(LS_IPTV, "libav: Could not open input '%s': %s", la->url, av_err2str(ret));
     goto fail;
   }
@@ -182,6 +195,7 @@ unref:
   av_write_trailer(la->octx);
 
 fail:
+  av_dict_free(&input_opts);
   free(buf);
   return NULL;
 }
@@ -196,10 +210,23 @@ iptv_libav_start
   iptv_libav_priv_t *la = calloc(1, sizeof(*la));
 
   assert(raw);
-  tvh_mutex_init(&la->lock, NULL);
-  im->im_opaque = la;
+  if (la == NULL)
+    return SM_CODE_TUNING_FAILED;
   if (strncmp(raw, "libav:", 6) == 0)
     raw += 6;
+
+  if ((!strncasecmp(raw, "http://", 7) ||
+       !strncasecmp(raw, "https://", 8)) &&
+      config.http_user_agent && config.http_user_agent[0]) {
+    la->http_user_agent = strdup(config.http_user_agent);
+    if (la->http_user_agent == NULL) {
+      free(la);
+      return SM_CODE_TUNING_FAILED;
+    }
+  }
+
+  tvh_mutex_init(&la->lock, NULL);
+  im->im_opaque = la;
   la->url = raw;
   la->mux = im;
   tvh_pipe(O_NONBLOCK, &la->pipe);
@@ -230,6 +257,7 @@ iptv_libav_stop
   avformat_close_input(&la->ictx);
   avformat_free_context(la->octx);
   sbuf_free(&la->sbuf);
+  free(la->http_user_agent);
   free(la);
 }
 
