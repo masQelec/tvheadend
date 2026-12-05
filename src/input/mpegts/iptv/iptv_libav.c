@@ -31,6 +31,7 @@
 #endif
 
 #define WRITE_BUFFER_SIZE (188*500)
+#define LIBAV_QUEUE_LIMIT (5*1024*1024)
 
 typedef struct {
   const char *url;
@@ -53,6 +54,8 @@ typedef struct {
   sbuf_t sbuf;
 } iptv_libav_priv_t;
 
+static void iptv_libav_wake(iptv_libav_priv_t *la);
+
 /*
  *
  */
@@ -66,24 +69,35 @@ iptv_libav_write_packet(void *opaque, uint8_t *buf, int buf_size)
 {
   iptv_libav_priv_t *la = opaque;
 
-  if (buf_size > 0) {
-    tvh_mutex_lock(&la->lock);
-    if (la->sbuf.sb_ptr < 5*1024*1024) {
-      while (atomic_get(&la->pause)) {
-        if (!atomic_get(&la->running))
-          goto fin;
-        tvh_mutex_unlock(&la->lock);
-        tvh_usleep(500000);
-        tvh_mutex_lock(&la->lock);
-      }
-      sbuf_append(&la->sbuf, buf, buf_size);
-      /* notify iptv layer that we have new data to read */
-      if (write(la->pipe.wr, "", 1)) {};
+  int waited = 0;
+
+  if (buf_size <= 0)
+    return 0;
+  if (buf_size > LIBAV_QUEUE_LIMIT)
+    return AVERROR(EINVAL);
+
+  tvh_mutex_lock(&la->lock);
+  while (atomic_get(&la->running) &&
+         (atomic_get(&la->pause) ||
+          la->sbuf.sb_ptr > LIBAV_QUEUE_LIMIT - buf_size)) {
+    if (!waited && la->sbuf.sb_ptr > LIBAV_QUEUE_LIMIT - buf_size) {
+      tvhdebug(LS_IPTV, "libav: output queue full, waiting for consumer");
+      waited = 1;
     }
-fin:
+    /* Never wait with the buffer mutex held. The consumer must be able
+     * to drain the queue, and stop must be able to join this worker. */
     tvh_mutex_unlock(&la->lock);
+    tvh_usleep(20000);
+    tvh_mutex_lock(&la->lock);
   }
-  return 0;
+  if (!atomic_get(&la->running)) {
+    tvh_mutex_unlock(&la->lock);
+    return AVERROR_EXIT;
+  }
+  sbuf_append(&la->sbuf, buf, buf_size);
+  iptv_libav_wake(la);
+  tvh_mutex_unlock(&la->lock);
+  return buf_size;
 }
 
 /*
@@ -482,8 +496,13 @@ iptv_libav_pause ( iptv_input_t *mi, iptv_mux_t *im, int pause )
 {
   iptv_libav_priv_t *la = im->im_opaque;
 
-  if (la)
+  if (la) {
     atomic_set(&la->pause, pause);
+    /* A pause can leave data in the core buffer after the last pipe
+     * notification. Revisit it even if no more upstream data arrives. */
+    if (!pause)
+      iptv_libav_wake(la);
+  }
 }
 
 /*
