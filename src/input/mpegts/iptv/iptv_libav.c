@@ -101,7 +101,8 @@ iptv_libav_thread(void *aux)
   const AVCodec *codec;
   uint8_t *buf = NULL;
   AVDictionary *input_opts = NULL;
-  int ret, i;
+  int ret = AVERROR(ENOMEM), i;
+  int trailer_ret;
 
   buf = av_malloc(WRITE_BUFFER_SIZE);
   if (buf == NULL)
@@ -117,8 +118,10 @@ iptv_libav_thread(void *aux)
 
   /* Allow cancellation while opening the input, not only after it opens. */
   la->ictx = avformat_alloc_context();
-  if (la->ictx == NULL)
+  if (la->ictx == NULL) {
+    ret = AVERROR(ENOMEM);
     goto fail;
+  }
   la->ictx->interrupt_callback.callback = iptv_libav_interrupt_callback;
   la->ictx->interrupt_callback.opaque = la;
 
@@ -134,12 +137,17 @@ iptv_libav_thread(void *aux)
   }
 
   ret = avformat_alloc_output_context2(&la->octx, NULL, "mpegts", NULL);
-  if (ret < 0 || la->octx == NULL)
+  if (ret < 0 || la->octx == NULL) {
+    if (ret >= 0)
+      ret = AVERROR(ENOMEM);
     goto fail;
+  }
   la->octx->pb = avio_alloc_context(buf, WRITE_BUFFER_SIZE, AVIO_FLAG_WRITE,
                                     la, NULL, iptv_libav_write_packet, NULL);
-  if (la->octx->pb == NULL)
+  if (la->octx->pb == NULL) {
+    ret = AVERROR(ENOMEM);
     goto fail;
+  }
   buf = NULL; /* The AVIO context now owns the buffer. */
   la->octx->interrupt_callback.callback = iptv_libav_interrupt_callback;
   la->octx->interrupt_callback.opaque = la;
@@ -149,6 +157,7 @@ iptv_libav_thread(void *aux)
     codec = avcodec_find_encoder(in_stream->codecpar->codec_id);
     out_stream = avformat_new_stream(la->octx, codec);
     if (out_stream == NULL) {
+      ret = AVERROR(ENOMEM);
       tvherror(LS_IPTV, "libav: Failed allocating output stream");
       goto fail;
     }
@@ -193,7 +202,9 @@ iptv_libav_thread(void *aux)
 unref:
     av_packet_unref(&pkt);
   }
-  av_write_trailer(la->octx);
+  trailer_ret = av_write_trailer(la->octx);
+  if ((ret >= 0 || ret == AVERROR_EOF) && trailer_ret < 0)
+    ret = trailer_ret;
 
 fail:
   av_dict_free(&input_opts);
@@ -202,6 +213,17 @@ fail:
     avio_context_free(&la->octx->pb);
   }
   av_free(buf);
+  /* Close the upstream session even if subscribers have not yet stopped. */
+  avformat_close_input(&la->ictx);
+  avformat_free_context(la->octx);
+  la->octx = NULL;
+
+  if (!atomic_get(&la->running))
+    tvhdebug(LS_IPTV, "libav: input worker cancelled");
+  else if (ret == AVERROR_EOF)
+    tvhinfo(LS_IPTV, "libav: input worker reached EOF");
+  else if (ret < 0)
+    tvherror(LS_IPTV, "libav: input worker ended: %s", av_err2str(ret));
   return NULL;
 }
 
@@ -285,8 +307,7 @@ iptv_libav_stop
   /* Close only the write end. The read end is im->mm_iptv_fd, which
    * iptv_input_close_fds() removes from the poll set and closes. */
   close(la->pipe.wr);
-  avformat_close_input(&la->ictx);
-  avformat_free_context(la->octx);
+  /* The joined worker has released its FFmpeg contexts. */
   sbuf_free(&la->sbuf);
   tvh_mutex_destroy(&la->lock);
   free(la->http_user_agent);
