@@ -143,6 +143,7 @@ struct iptv_mux
   char                 *mm_iptv_url_sane;
   char                 *mm_iptv_url_raw;
   char                 *mm_iptv_url_cmpid;
+  char                 *mm_iptv_cuid; /* stable per-network playlist key, optional */
   char                 *mm_iptv_ret_url;
   char                 *mm_iptv_ret_url_sane;
   char                 *mm_iptv_ret_url_raw;

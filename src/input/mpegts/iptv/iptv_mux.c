@@ -158,6 +158,13 @@ const idclass_t iptv_mux_class =
       .opts     = PO_MULTILINE | PO_HIDDEN | PO_NOUI,
     },
     {
+      .type     = PT_STR,
+      .id       = "iptv_cuid",
+      .name     = N_("Stable playlist channel identity"),
+      .off      = offsetof(iptv_mux_t, mm_iptv_cuid),
+      .opts     = PO_HIDDEN | PO_NOUI,
+    },
+    {
       .type     = PT_BOOL,
       .id       = "iptv_substitute",
       .name     = N_("Substitute formatters"),
@@ -331,6 +338,7 @@ iptv_mux_free ( mpegts_mux_t *mm )
   free(im->mm_iptv_url_sane);
   free(im->mm_iptv_url_raw);
   free(im->mm_iptv_url_cmpid);
+  free(im->mm_iptv_cuid);
   free(im->mm_iptv_ret_url);
   free(im->mm_iptv_ret_url_sane);
   free(im->mm_iptv_ret_url_raw);
