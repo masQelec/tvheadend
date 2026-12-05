@@ -574,9 +574,11 @@ iptv_input_thread ( void *aux )
       /* Get data */
       if ((n = im->im_handler->read(mi, im)) < 0) {
         tvherror(LS_IPTV, "read() error %s", strerror(errno));
-        im->im_handler->stop(mi, im);
+        iptv_input_pause_handler(mi, im, 1);
+        mpegts_input_terminal(im->mm_active, &im->mm_iptv_buffer,
+                              SM_CODE_NO_INPUT);
         tvh_mutex_unlock(&iptv_lock);
-        break;
+        continue;
       }
       r = iptv_input_recv_packets(im, n);
       if (r == 1)
