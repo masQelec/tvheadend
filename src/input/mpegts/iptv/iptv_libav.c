@@ -116,14 +116,19 @@ iptv_libav_thread(void *aux)
       goto fail;
   }
 
+  /* Allow cancellation while opening the input, not only after it opens. */
+  la->ictx = avformat_alloc_context();
+  if (la->ictx == NULL)
+    goto fail;
+  la->ictx->interrupt_callback.callback = iptv_libav_interrupt_callback;
+  la->ictx->interrupt_callback.opaque = la;
+
   ret = avformat_open_input(&la->ictx, la->url, NULL, &input_opts);
   av_dict_free(&input_opts);
   if (ret < 0) {
     tvherror(LS_IPTV, "libav: Could not open input: %s", av_err2str(ret));
     goto fail;
   }
-  la->ictx->interrupt_callback.callback = iptv_libav_interrupt_callback;
-  la->ictx->interrupt_callback.opaque = la;
   if ((ret = avformat_find_stream_info(la->ictx, 0)) < 0) {
     tvherror(LS_IPTV, "libav: Unable to find stream info: %s", av_err2str(ret));
     goto fail;
