@@ -42,6 +42,8 @@ typedef struct {
   int64_t io_deadline;
   int io_timed_out; /* sticky until the session ends */
   int http_input;
+  int nested_http_error;
+  int (*original_io_open)(AVFormatContext *, AVIOContext **, const char *, int, AVDictionary **);
   int64_t timeline_end_us; /* worker-owned, AV_NOPTS_VALUE until media */
   uint8_t ts_cc[8192]; /* last emitted payload CC + 1, zero means unseen */
   uint8_t ts_partial[188];
@@ -154,6 +156,21 @@ iptv_libav_interrupt_callback(void *opaque)
   return 0;
 }
 
+/* Preserve the actual error from nested HTTP opens. HLS can turn a
+ * failed playlist reload into EOF in its public packet reader. Delegate
+ * to FFmpeg's original callback to preserve its protocol/options policy. */
+static int
+iptv_libav_io_open(AVFormatContext *ctx, AVIOContext **pb,
+                   const char *url, int flags, AVDictionary **opts)
+{
+  iptv_libav_priv_t *la = ctx->opaque;
+  int ret = la->original_io_open(ctx, pb, url, flags, opts);
+
+  if (!strncasecmp(url, "http://", 7) || !strncasecmp(url, "https://", 8))
+    la->nested_http_error = ret < 0 ? ret : 0;
+  return ret;
+}
+
 /* The worker owns these fields. Only input operations are timed, not
  * output backpressure or deliberate pauses. */
 static void
@@ -199,6 +216,7 @@ iptv_libav_session(iptv_libav_priv_t *la, int *stable, int *input_error)
   *stable = 0;
   *input_error = 0;
   la->io_timed_out = 0;
+  la->nested_http_error = 0;
 
   buf = av_malloc(WRITE_BUFFER_SIZE);
   if (buf == NULL)
@@ -220,6 +238,11 @@ iptv_libav_session(iptv_libav_priv_t *la, int *stable, int *input_error)
   }
   la->ictx->interrupt_callback.callback = iptv_libav_interrupt_callback;
   la->ictx->interrupt_callback.opaque = la;
+  if (la->http_input && la->ictx->io_open) {
+    la->original_io_open = la->ictx->io_open;
+    la->ictx->opaque = la;
+    la->ictx->io_open = iptv_libav_io_open;
+  }
 
   iptv_libav_io_begin(la);
   ret = avformat_open_input(&la->ictx, la->url, NULL, &input_opts);
@@ -288,6 +311,12 @@ iptv_libav_session(iptv_libav_priv_t *la, int *stable, int *input_error)
     iptv_libav_io_begin(la);
     ret = av_read_frame(la->ictx, &pkt);
     ret = iptv_libav_io_end(la, ret);
+    if (ret == AVERROR_EOF && la->nested_http_error < 0 &&
+        la->ictx->iformat && !strcmp(la->ictx->iformat->name, "hls") &&
+        la->ictx->duration == AV_NOPTS_VALUE) {
+      ret = la->nested_http_error;
+      tvhinfo(LS_IPTV, "libav: HLS EOF after HTTP open failure: %s", av_err2str(ret));
+    }
     if (ret < 0) {
       *input_error = ret != AVERROR_EOF;
       if (ret != AVERROR_EOF)
