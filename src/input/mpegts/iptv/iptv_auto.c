@@ -1004,6 +1004,44 @@ skip_url:
         change = 1;
       }
       if (strcmp(im->mm_iptv_icon ?: "", logo ?: "")) {
+        /*
+         * G3BB: refresh playlist-owned channel icons conservatively.
+         * Only absolute HTTP(S) URLs, one mapped service per channel,
+         * and preserve icons that differ from the old playlist URL.
+         */
+        const char *old_logo = im->mm_iptv_icon;
+        int refresh_icons =
+          old_logo && logo &&
+          ((!strncmp(old_logo, "http://", 7) ||
+            !strncmp(old_logo, "https://", 8)) &&
+           (!strncmp(logo, "http://", 7) ||
+            !strncmp(logo, "https://", 8))) &&
+          (!strncmp(in->in_url ?: "", "http://", 7) ||
+           !strncmp(in->in_url ?: "", "https://", 8));
+
+        if (refresh_icons) {
+          mpegts_service_t *ms;
+          idnode_list_mapping_t *ilm;
+
+          LIST_FOREACH(ms, &mm->mm_services, s_dvb_mux_link) {
+            LIST_FOREACH(ilm, &ms->s_channels, ilm_in1_link) {
+              channel_t *ch = (channel_t *)ilm->ilm_in2;
+              idnode_list_mapping_t *link;
+              int links = 0;
+
+              LIST_FOREACH(link, &ch->ch_services, ilm_in2_link)
+                links++;
+
+              if (links != 1 || !ch->ch_icon ||
+                  strcmp(ch->ch_icon, old_logo))
+                continue;
+
+              if (channel_set_icon(ch, logo))
+                idnode_changed(&ch->ch_id);
+            }
+          }
+        }
+
         free(im->mm_iptv_icon);
         im->mm_iptv_icon = logo ? strdup(logo) : NULL;
         change = 1;
