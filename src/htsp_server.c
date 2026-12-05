@@ -18,6 +18,11 @@
 
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <unistd.h>
+#include <string.h>
+
+#include "dvr/dvr_usb_storage.h"
+#include "dvr/dvr_usb_secure_open.h"
 
 #include "tvheadend.h"
 #include "atomic.h"
@@ -58,6 +63,7 @@ static void *htsp_server, *htsp_server_2;
 #define HTSP_ASYNC_EPG  0x02
 
 #define HTSP_ASYNC_EPG_INTERVAL 30
+#define G3BD_USB_HTSP_SCAN_SECONDS 3
 
 #define HTSP_PRIV_MASK (ACCESS_HTSP_STREAMING)
 
@@ -116,6 +122,11 @@ typedef struct htsp_msg_q {
 /**
  *
  */
+typedef struct g3bd_usb_seen {
+  struct g3bd_usb_seen *next;
+  uint32_t id;
+} g3bd_usb_seen_t;
+
 typedef struct htsp_connection {
   LIST_ENTRY(htsp_connection) htsp_link;
 
@@ -133,6 +144,8 @@ typedef struct htsp_connection {
   int64_t  htsp_epg_window;      // only send async epg updates within this window (seconds)
   int64_t  htsp_epg_lastupdate;  // last update time for async epg events
   mtimer_t htsp_epg_timer;       // timer for async epg updates
+  mtimer_t g3bd_usb_timer;      // removable DVR availability
+  g3bd_usb_seen_t *g3bd_usb_seen;
 
   /**
    * Async mode
@@ -1638,6 +1651,153 @@ htsp_method_getSysTime(htsp_connection_t *htsp, htsmsg_t *in)
   return out;
 }
 
+/* G3BD-P16: HTSP-only removable DVR visibility.
+ * Never remove a persistent DVR entry because a volume is absent.
+ * All calls run under global_lock, like the regular HTSP metadata events.
+ */
+static int
+g3bd_htsp_usb_entry(dvr_entry_t *de)
+{
+  const char *path;
+  if (de->de_sched_state != DVR_COMPLETED) return 0;
+  path = dvr_get_filename(de);
+  return path && !strncmp(path, "/var/media/", 11);
+}
+
+static int
+g3bd_htsp_usb_available(dvr_entry_t *de)
+{
+  const char *path, *slash, *expected;
+  htsmsg_field_t *field;
+  htsmsg_t *file;
+  char root[4096];
+  unsigned long mount_id = 0;
+  size_t n;
+  int rootfd = -1, filefd = -1, ok = 0;
+
+  if (!g3bd_htsp_usb_entry(de)) return 1;
+  if (!de->de_files) return 0;
+  path = dvr_get_filename(de);
+  slash = strchr(path + 11, '/');
+  if (!slash || !slash[1]) return 0;
+  n = (size_t)(slash - path);
+  if (n >= sizeof(root)) return 0;
+  memcpy(root, path, n);
+  root[n] = '\0';
+
+  /* Locate the marker associated with this particular recording file. */
+  expected = NULL;
+  HTSMSG_FOREACH(field, de->de_files) {
+    file = htsmsg_field_get_map(field);
+    if (file && htsmsg_get_str(file, "filename") &&
+        !strcmp(htsmsg_get_str(file, "filename"), path)) {
+      expected = htsmsg_get_str(file, "g3bd_usb_volume_id");
+      break;
+    }
+  }
+  if (!expected || strlen(expected) != 32) return 0;
+  if (dvr_usb_storage_check_mount_identity(root, &mount_id) != 1)
+    return 0;
+  rootfd = dvr_usb_secure_open_root(root);
+  if (rootfd < 0) return 0;
+  if (dvr_usb_secure_root_matches_id(rootfd, mount_id) &&
+      dvr_usb_secure_root_is_current(rootfd, root) &&
+      !dvr_usb_secure_recording_verify_at(rootfd, slash + 1,
+                                          expected, &filefd) &&
+      dvr_usb_secure_root_is_current(rootfd, root))
+    ok = 1;
+  if (filefd >= 0) close(filefd);
+  close(rootfd);
+  return ok;
+}
+
+static int
+g3bd_htsp_seen(htsp_connection_t *htsp, uint32_t id)
+{
+  g3bd_usb_seen_t *n;
+  for (n = htsp->g3bd_usb_seen; n; n = n->next)
+    if (n->id == id) return 1;
+  return 0;
+}
+
+static void
+g3bd_htsp_mark_seen(htsp_connection_t *htsp, uint32_t id)
+{
+  g3bd_usb_seen_t *n;
+  if (g3bd_htsp_seen(htsp, id)) return;
+  n = malloc(sizeof(*n));
+  if (!n) return;
+  n->id = id;
+  n->next = htsp->g3bd_usb_seen;
+  htsp->g3bd_usb_seen = n;
+}
+
+static void
+g3bd_htsp_forget(htsp_connection_t *htsp, uint32_t id)
+{
+  g3bd_usb_seen_t **p = &htsp->g3bd_usb_seen;
+  while (*p) {
+    g3bd_usb_seen_t *n = *p;
+    if (n->id == id) {
+      *p = n->next;
+      free(n);
+      return;
+    }
+    p = &n->next;
+  }
+}
+
+static void
+g3bd_htsp_send_hide(htsp_connection_t *htsp, uint32_t id)
+{
+  htsmsg_t *m = htsmsg_create_map();
+  htsmsg_add_u32(m, "id", id);
+  htsmsg_add_str(m, "method", "dvrEntryDelete");
+  htsp_send_message(htsp, m, NULL);
+}
+
+static void
+g3bd_htsp_usb_scan(void *aux)
+{
+  htsp_connection_t *htsp = aux;
+  dvr_entry_t *de;
+  g3bd_usb_seen_t *n, *next;
+
+  LIST_FOREACH(de, &dvrentries, de_global_link) {
+    uint32_t id;
+    int available, seen;
+    if (!g3bd_htsp_usb_entry(de) ||
+        dvr_entry_verify(de, htsp->htsp_granted_access, 1))
+      continue;
+    id = idnode_get_short_uuid(&de->de_id);
+    seen = g3bd_htsp_seen(htsp, id);
+    available = g3bd_htsp_usb_available(de);
+    if (available && !seen) {
+      htsp_send_message(htsp, htsp_build_dvrentry(htsp, de,
+                        "dvrEntryAdd", htsp->htsp_language, 0), NULL);
+      g3bd_htsp_mark_seen(htsp, id);
+    } else if (!available && seen) {
+      g3bd_htsp_send_hide(htsp, id);
+      g3bd_htsp_forget(htsp, id);
+    }
+  }
+  /* Forget entries deleted from Tvheadend itself. Their ordinary HTSP
+   * removal event was already emitted by dvr_entry_destroy(). */
+  for (n = htsp->g3bd_usb_seen; n; n = next) {
+    int found = 0;
+    next = n->next;
+    LIST_FOREACH(de, &dvrentries, de_global_link)
+      if (g3bd_htsp_usb_entry(de) &&
+          idnode_get_short_uuid(&de->de_id) == n->id) {
+        found = 1;
+        break;
+      }
+    if (!found) g3bd_htsp_forget(htsp, n->id);
+  }
+  mtimer_arm_rel(&htsp->g3bd_usb_timer, g3bd_htsp_usb_scan,
+                 htsp, sec2mono(G3BD_USB_HTSP_SCAN_SECONDS));
+}
+
 /**
  * Switch the HTSP connection into async mode
  */
@@ -1729,8 +1889,14 @@ htsp_method_async(htsp_connection_t *htsp, htsmsg_t *in)
 
   /* Send all DVR entries */
   LIST_FOREACH(de, &dvrentries, de_global_link)
-    if (!dvr_entry_verify(de, htsp->htsp_granted_access, 1))
-      htsp_send_message(htsp, htsp_build_dvrentry(htsp, de, "dvrEntryAdd", htsp->htsp_language, 0), NULL);
+    if (!dvr_entry_verify(de, htsp->htsp_granted_access, 1)) {
+      if (g3bd_htsp_usb_entry(de)) {
+        if (!g3bd_htsp_usb_available(de)) continue;
+        g3bd_htsp_mark_seen(htsp, idnode_get_short_uuid(&de->de_id));
+      }
+      htsp_send_message(htsp, htsp_build_dvrentry(htsp, de,
+                        "dvrEntryAdd", htsp->htsp_language, 0), NULL);
+    }
 
   /* Send EPG updates */
   if (epg)
@@ -1743,6 +1909,8 @@ htsp_method_async(htsp_connection_t *htsp, htsmsg_t *in)
 
   /* Insert in list so it will get all updates */
   LIST_INSERT_HEAD(&htsp_async_connections, htsp, htsp_async_link);
+  mtimer_arm_rel(&htsp->g3bd_usb_timer, g3bd_htsp_usb_scan,
+                 htsp, sec2mono(G3BD_USB_HTSP_SCAN_SECONDS));
 
   return NULL;
 }
@@ -3632,6 +3800,12 @@ htsp_serve(int fd, void **opaque, struct sockaddr_storage *source,
     LIST_REMOVE(&htsp, htsp_async_link);
 
   mtimer_disarm(&htsp.htsp_epg_timer);
+  mtimer_disarm(&htsp.g3bd_usb_timer);
+  while (htsp.g3bd_usb_seen) {
+    g3bd_usb_seen_t *n = htsp.g3bd_usb_seen;
+    htsp.g3bd_usb_seen = n->next;
+    free(n);
+  }
 
   /* deregister this client */
   LIST_REMOVE(&htsp, htsp_link);
@@ -3902,8 +4076,27 @@ _htsp_dvr_entry_update(dvr_entry_t *de, const char *method, htsmsg_t *msg)
   LIST_FOREACH(htsp, &htsp_async_connections, htsp_async_link) {
     if (htsp->htsp_async_mode & HTSP_ASYNC_ON)
       if (!dvr_entry_verify(de, htsp->htsp_granted_access, 1)) {
-        htsmsg_t *m = msg ? htsmsg_copy(msg)
-                        : htsp_build_dvrentry(htsp, de, method, htsp->htsp_language, 0);
+        const char *send_method = method;
+        if (g3bd_htsp_usb_entry(de)) {
+          uint32_t id = idnode_get_short_uuid(&de->de_id);
+          int seen = g3bd_htsp_seen(htsp, id);
+          if (!g3bd_htsp_usb_available(de)) {
+            if (seen) {
+              g3bd_htsp_send_hide(htsp, id);
+              g3bd_htsp_forget(htsp, id);
+            }
+            continue;
+          }
+          if (!seen) {
+            g3bd_htsp_mark_seen(htsp, id);
+            send_method = "dvrEntryAdd";
+          } else if (!strcmp(method, "dvrEntryAdd")) {
+            send_method = "dvrEntryUpdate";
+          }
+        }
+        htsmsg_t *m = msg && send_method == method ? htsmsg_copy(msg)
+                        : htsp_build_dvrentry(htsp, de, send_method,
+                                               htsp->htsp_language, 0);
         htsp_send_message(htsp, m, NULL);
       }
   }
@@ -3938,6 +4131,9 @@ htsp_dvr_entry_update_stats(dvr_entry_t *de)
   LIST_FOREACH(htsp, &htsp_async_connections, htsp_async_link) {
     if (htsp->htsp_async_mode & HTSP_ASYNC_ON){
       if (!dvr_entry_verify(de, htsp->htsp_granted_access, 1)) {
+        if (g3bd_htsp_usb_entry(de) &&
+            !g3bd_htsp_seen(htsp, idnode_get_short_uuid(&de->de_id)))
+          continue;
         htsmsg_t *m = htsp_build_dvrentry(htsp, de, "dvrEntryUpdate", htsp->htsp_language, htsp->htsp_version <= 25 ? 0 : 1);
         htsp_send_message(htsp, m, NULL);
       }
@@ -3955,6 +4151,11 @@ htsp_dvr_entry_delete(dvr_entry_t *de)
   htsmsg_add_u32(m, "id", idnode_get_short_uuid(&de->de_id));
   htsmsg_add_str(m, "method", "dvrEntryDelete");
   htsp_async_send(m, HTSP_ASYNC_ON, de);
+  {
+    htsp_connection_t *htsp;
+    LIST_FOREACH(htsp, &htsp_async_connections, htsp_async_link)
+      g3bd_htsp_forget(htsp, idnode_get_short_uuid(&de->de_id));
+  }
 }
 
 /**
