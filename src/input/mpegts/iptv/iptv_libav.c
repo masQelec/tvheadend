@@ -246,6 +246,12 @@ iptv_libav_session(iptv_libav_priv_t *la, int *stable, int *input_error)
     if ((pkt.dts != AV_NOPTS_VALUE && pkt.dts < 0) ||
         (pkt.pts != AV_NOPTS_VALUE && pkt.pts < 0))
       goto unref;
+    /* Some demuxers discover additional streams after the initial probe.
+     * Never index the fixed output stream array with a late stream. */
+    if (pkt.stream_index < 0 ||
+        (unsigned)pkt.stream_index >= la->ictx->nb_streams ||
+        (unsigned)pkt.stream_index >= la->octx->nb_streams)
+      goto unref;
     in_stream  = la->ictx->streams[pkt.stream_index];
     out_stream = la->octx->streams[pkt.stream_index];
     /* copy packet */
