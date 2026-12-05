@@ -827,6 +827,71 @@ pass_muxer_open_stream(muxer_t *m, int fd)
 /**
  * Open the file and set the file descriptor
  */
+/*
+ * G3BD-P54: adopt an existing file descriptor in file mode.
+ *
+ * This function is not called by DVR yet.
+ * Descriptor ownership on success belongs to the muxer.
+ */
+static int
+pass_muxer_open_fd(muxer_t *m, int fd, const char *filename)
+{
+  pass_muxer_t *pm = (pass_muxer_t *)m;
+  struct stat st;
+  char *name;
+
+  if (fd < 0 || !filename)
+    return -1;
+
+  /* G3BD-P79: only adopt a regular recording file. */
+  /* G3BD-P83: distinguish fstat failure from non-regular FD. */
+  if (fstat(fd, &st) != 0) {
+    pm->pm_error = errno;
+    pm->m_errors++;
+    return -1;
+  }
+  if (!S_ISREG(st.st_mode)) {
+    errno = EINVAL;
+    pm->pm_error = EINVAL;
+    pm->m_errors++;
+    return -1;
+  }
+
+  name = strdup(filename);
+  if (!name) {
+    pm->pm_error = ENOMEM;
+    pm->m_errors++;
+    return -1;
+  }
+
+  if (fchmod(fd, pm->m_config.m_file_permissions))
+    tvhwarn(LS_PASS, "%s: Unable to change permissions -- %s",
+            filename, strerror(errno));
+
+  pm->pm_off = 0;
+  pm->pm_seekable = 1;
+  pm->pm_ofd = fd;
+  pm->pm_filename = name;
+
+  /*
+   * G3BD-P56 ownership contract:
+   * Success: muxer owns fd.
+   * Failure: caller retains fd; remove all muxer references.
+   */
+  if (pass_muxer_open2(pm) != 0) {
+    pm->pm_ofd = -1;
+    pm->pm_fd = -1;
+    pm->pm_seekable = 0;
+    pm->pm_spawn_pid = -1;
+    free(pm->pm_filename);
+    pm->pm_filename = NULL;
+    pm->m_errors++;
+    return -1;
+  }
+
+  return 0;
+}
+
 static int
 pass_muxer_open_file(muxer_t *m, const char *filename)
 {
@@ -1134,6 +1199,7 @@ pass_muxer_create(const muxer_config_t *m_cfg,
   pm = calloc(1, sizeof(pass_muxer_t));
   pm->m_open_stream  = pass_muxer_open_stream;
   pm->m_open_file    = pass_muxer_open_file;
+  pm->m_open_fd      = pass_muxer_open_fd;
   pm->m_init         = pass_muxer_init;
   pm->m_reconfigure  = pass_muxer_reconfigure;
   pm->m_mime         = pass_muxer_mime;

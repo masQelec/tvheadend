@@ -44,6 +44,7 @@ typedef struct lav_muxer {
   const AVBitStreamFilter *bsf_hevc_filter;
   const AVBitStreamFilter *bsf_vp9_filter;
   int lm_fd;
+  int lm_fd_owned;
   int lm_init;
 } lav_muxer_t;
 
@@ -82,6 +83,57 @@ lav_muxer_write(void *opaque, uint8_t *buf, int buf_size)
 }
 
 
+
+/* G3BD-P60A: regular-file AVIO callbacks */
+#if LIBAVFORMAT_VERSION_MAJOR > 60
+static int
+lav_muxer_file_write(void *opaque, const uint8_t *buf, int size)
+#else
+static int
+lav_muxer_file_write(void *opaque, uint8_t *buf, int size)
+#endif
+{
+  lav_muxer_t *lm = opaque;
+  int done = 0;
+
+  while (done < size) {
+    ssize_t n = write(lm->lm_fd, buf + done, size - done);
+    if (n < 0 && errno == EINTR)
+      continue;
+    if (n <= 0) {
+      lm->m_errors++;
+      return AVERROR(n < 0 ? errno : EIO);
+    }
+    done += n;
+  }
+  return done;
+}
+
+static int64_t
+lav_muxer_file_seek(void *opaque, int64_t offset, int whence)
+{
+  lav_muxer_t *lm = opaque;
+  struct stat st;
+  off_t pos;
+
+  if (whence == AVSEEK_SIZE) {
+    if (fstat(lm->lm_fd, &st))
+      return AVERROR(errno);
+    return st.st_size;
+  }
+
+#ifdef AVSEEK_FORCE
+  whence &= ~AVSEEK_FORCE;
+#endif
+
+  if (whence != SEEK_SET && whence != SEEK_CUR &&
+      whence != SEEK_END)
+    return AVERROR(EINVAL);
+
+  pos = lseek(lm->lm_fd, (off_t)offset, whence);
+  return pos == (off_t)-1 ? AVERROR(errno) : pos;
+}
+
 /**
  * Add a stream to the muxer
  */
@@ -94,7 +146,9 @@ lav_muxer_add_stream(lav_muxer_t *lm,
   const AVCodec *codec; 
   int rc = -1;
 
+
   st = avformat_new_stream(lm->lm_oc, NULL);
+
   if (!st)
     return -1;
 
@@ -392,8 +446,13 @@ lav_muxer_init(muxer_t* m, struct streaming_start *ss, const char *name)
     break;
   }
   fmt = lm->lm_oc->oformat;
-  if(avformat_alloc_output_context2(&oc, fmt, muxer_name, NULL) < 0) {
-    tvherror(LS_LIBAV,  "Can't find the '%s' muxer", muxer_name);
+  /*
+   * G3BD-P120: lav_muxer_create() already allocated lm_oc and
+   * selected its output format. Keep that context: the file/FD,
+   * streams, metadata and trailer must share the same owner.
+   */
+  if (!oc || !fmt) {
+    tvherror(LS_LIBAV, "Missing output context or format");
     return -1;
   }
   av_dict_set(&oc->metadata, "title", name, 0);
@@ -427,6 +486,7 @@ lav_muxer_init(muxer_t* m, struct streaming_start *ss, const char *name)
   for(i=0; i < ss->ss_num_components; i++) {
     ssc = &ss->ss_components[i];
 
+
     if(ssc->ssc_disabled)
       continue;
 
@@ -437,6 +497,7 @@ lav_muxer_init(muxer_t* m, struct streaming_start *ss, const char *name)
       ssc->ssc_muxer_disabled = 1;
       continue;
     }
+
 
     if(lav_muxer_add_stream(lm, ssc)) {
       tvherror(LS_LIBAV,  "Failed to add %s stream", 
@@ -562,6 +623,60 @@ lav_muxer_open_stream(muxer_t *m, int fd)
   return 0;
 }
 
+
+
+/* G3BD-P60B: regular-file descriptor opening */
+static int
+lav_muxer_open_fd(muxer_t *m, int fd, const char *filename)
+{
+  lav_muxer_t *lm = (lav_muxer_t *)m;
+  AVIOContext *pb;
+  uint8_t *buf;
+  struct stat st;
+
+  if (fd < 0 || !filename || lm->lm_fd >= 0 ||
+      lm->lm_oc->pb != NULL)
+    return -1;
+
+  /* G3BD-P84: distinguish fstat errors from non-regular FDs. */
+  if (fstat(fd, &st) != 0) {
+    lm->m_errors++;
+    return -1;
+  }
+  if (!S_ISREG(st.st_mode)) {
+    errno = EINVAL;
+    lm->m_errors++;
+    return -1;
+  }
+
+  buf = av_malloc(MUX_BUF_SIZE);
+  if (!buf) {
+    lm->m_errors++;
+    return -1;
+  }
+
+  pb = avio_alloc_context(buf, MUX_BUF_SIZE, 1, lm,
+                          NULL, lav_muxer_file_write,
+                          lav_muxer_file_seek);
+  if (!pb) {
+    av_free(buf);
+    lm->m_errors++;
+    return -1;
+  }
+
+  if (fchmod(fd, lm->m_config.m_file_permissions))
+    tvhwarn(LS_LIBAV,
+            "%s: Unable to change permissions -- %s",
+            filename, strerror(errno));
+
+  pb->seekable = AVIO_SEEKABLE_NORMAL;
+  lm->lm_fd = fd;
+  lm->lm_fd_owned = 1;
+  lm->lm_oc->pb = pb;
+  lm->lm_oc->flags |= AVFMT_FLAG_CUSTOM_IO;
+
+  return 0;
+}
 
 static int
 lav_muxer_open_file(muxer_t *m, const char *filename)
@@ -717,6 +832,20 @@ lav_muxer_close(muxer_t *m)
   }
 
   oc = lm->lm_oc;
+
+  /* G3BD-P61: flush and check regular-file AVIO errors. */
+  if (lm->lm_fd_owned && oc->pb) {
+    avio_flush(oc->pb);
+
+    if (oc->pb->error < 0) {
+      tvherror(LS_LIBAV,
+               "Recording AVIO write/flush error: %d",
+               oc->pb->error);
+      lm->m_errors++;
+      ret = -1;
+    }
+  }
+
   if (lm->lm_fd >= 0) {
     av_freep(&oc->pb->buffer);
 #if LIBAVFORMAT_VERSION_INT >= AV_VERSION_INT(57, 80, 100)
@@ -724,7 +853,19 @@ lav_muxer_close(muxer_t *m)
 #else
     av_freep(&oc->pb);
 #endif
+    /* G3BD-P60C: close only adopted file descriptors. */
+    if (lm->lm_fd_owned) {
+      if (close(lm->lm_fd) != 0) {
+        tvherror(LS_LIBAV,
+                 "Unable to close recording descriptor -- %s",
+                 strerror(errno));
+        lm->m_errors++;
+        ret = -1;
+      }
+    }
+
     lm->lm_fd = -1;
+    lm->lm_fd_owned = 0;
   } else {
     avio_closep(&oc->pb);
   }
@@ -808,6 +949,7 @@ lav_muxer_create(const muxer_config_t *m_cfg,
   lm = calloc(1, sizeof(lav_muxer_t));
   lm->m_open_stream  = lav_muxer_open_stream;
   lm->m_open_file    = lav_muxer_open_file;
+  lm->m_open_fd      = lav_muxer_open_fd;
   lm->m_init         = lav_muxer_init;
   lm->m_reconfigure  = lav_muxer_reconfigure;
   lm->m_mime         = lav_muxer_mime;
@@ -819,6 +961,7 @@ lav_muxer_create(const muxer_config_t *m_cfg,
   lm->lm_oc          = avformat_alloc_context();
   lm->lm_oc->oformat = fmt;
   lm->lm_fd          = -1;
+  lm->lm_fd_owned    = 0;
   lm->lm_init        = 0;
 
   return (muxer_t*)lm;

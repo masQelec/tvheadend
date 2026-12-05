@@ -899,18 +899,42 @@ deferred_unlink_dir_cb(void *s, int dearmed)
   if (unlink((const char *)du->filename))
     tvherror(LS_MAIN, "unable to remove file '%s'", (const char *)du->filename);
 
-  /* Remove all directories up to rootdir */
+  /* G3BD-P51 bounded directory cleanup */
+  {
+    size_t rootlen = strlen(du->rootdir);
+    size_t filelen = strlen(du->filename);
 
-  l = strlen(du->filename) - 1;
-  p = du->filename;
+    /* Normalize trailing separators, preserving '/'. */
+    while (rootlen > 1 && du->rootdir[rootlen - 1] == '/')
+      rootlen--;
 
-  for(; l >= 0; l--) {
-    if(p[l] == '/') {
-      p[l] = 0;
-      if(strncmp(p, du->rootdir, l) == 0)
-        break;
-      if(rmdir(p) == -1)
-        break;
+    /*
+     * The filename must be strictly below the configured root.
+     * A textual prefix alone is insufficient: /disk and /disk2
+     * are different directory trees.
+     */
+    if (rootlen > 0 &&
+        filelen > rootlen &&
+        strncmp(du->filename, du->rootdir, rootlen) == 0 &&
+        (du->rootdir[rootlen - 1] == '/' ||
+         du->filename[rootlen] == '/')) {
+
+      p = du->filename;
+      l = (int)filelen - 1;
+
+      for (; l >= (int)rootlen; l--) {
+        if (p[l] != '/')
+          continue;
+
+        /* Never remove the storage root itself. */
+        if ((size_t)l <= rootlen)
+          break;
+
+        p[l] = '\0';
+
+        if (rmdir(p) != 0)
+          break;
+      }
     }
   }
 

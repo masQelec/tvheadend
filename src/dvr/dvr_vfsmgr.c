@@ -21,6 +21,10 @@
 
 #include "tvheadend.h"
 #include "dvr.h"
+#include "dvr_usb_storage.h"
+#include "dvr_usb_secure_open.h"
+#include <unistd.h>
+#include <string.h>
 #include "atomic.h"
 #include "notify.h"
 #include "tvhvfs.h"
@@ -182,7 +186,7 @@ dvr_vfs_update_filename(const char *filename, htsmsg_t *fdata)
  * Return -1 on failure, -2 if disk stats unstable (no action taken), otherwise number of bytes cleaned
  */
 static int64_t
-dvr_disk_space_cleanup(dvr_config_t *cfg, int include_active)
+dvr_disk_space_cleanup(dvr_config_t *cfg, int include_active, const char *storage)
 {
   dvr_entry_t *de, *oldest;
   time_t stoptime;
@@ -199,10 +203,13 @@ dvr_disk_space_cleanup(dvr_config_t *cfg, int include_active)
   if (!cfg || !cfg->dvr_enabled)
     return -1;
 
-  if (tvh_vfs_fsid_build(cfg->dvr_storage, &diskdata, &fsid))
+  if (tvh_vfs_fsid_build(storage, &diskdata, &fsid))
     return -1;
 
+  /* G3BD-P46 destination-aware cleanup */
   dvfs = dvr_vfs_find(NULL, &fsid);
+  if (!dvfs)
+    return -1;
 
   /* When deleting a file from the disk, the system needs some time to actually do this */
   /* If calling this function too soon after the previous call, statvfs might be wrong/not updated yet */
@@ -280,6 +287,17 @@ dvr_disk_space_cleanup(dvr_config_t *cfg, int include_active)
         LIST_FOREACH(de, &dvrentries, de_global_link) {
           if (de->de_sched_state != DVR_RECORDING || !de->de_config || de->de_config != cfg)
             continue;
+
+        /* G3BD-P43 filesystem isolation */
+        {
+          const char *recfile = dvr_get_filename(de);
+          tvh_fsid_t recfsid;
+
+          if (!recfile ||
+              tvh_vfs_fsid_build(recfile, NULL, &recfsid) ||
+              !tvh_vfs_fsid_match(&fsid, &recfsid))
+            continue;
+        }
           dvr_stop_recording(de, SM_CODE_NO_SPACE, 1, 0);
         }
       }
@@ -317,6 +335,117 @@ dvr_disk_space_check()
 
   tvh_mutex_lock(&global_lock);
 
+
+  /*
+   * G3BD-P152D37: read-only per-recording USB monitoring.
+   *
+   * Do not select a new USB by free space or alphabetical order.
+   * Check the actual recording mount and its persisted token.
+   * Never delete files or change the DVR storage configuration.
+   */
+  {
+    LIST_FOREACH(de, &dvrentries, de_global_link) {
+      const char *recfile, *slash, *expected_token;
+      htsmsg_field_t *last;
+      htsmsg_t *file_map;
+      char usb_root[4096], actual_token[33];
+      size_t rootlen;
+      unsigned long detected_id = 0;
+      struct statvfs usb_stat;
+      tvh_fsid_t usb_fsid, rec_fsid;
+      int rootfd, verified;
+      int64_t available, required;
+
+      if (de->de_sched_state != DVR_RECORDING ||
+          !de->de_config || !de->de_config->dvr_enabled)
+        continue;
+
+      recfile = dvr_get_filename(de);
+      if (!recfile || strncmp(recfile, "/var/media/", 11))
+        continue;
+
+      if (!de->de_files)
+        continue;
+
+      last = htsmsg_field_last(de->de_files);
+      file_map = last ? htsmsg_field_get_map(last) : NULL;
+      expected_token = file_map ?
+          htsmsg_get_str(file_map, "g3bd_usb_volume_id") : NULL;
+
+      /* Never treat an unmarked recording as a managed USB file. */
+      if (!expected_token || strlen(expected_token) != 32)
+        continue;
+
+      slash = strchr(recfile + 11, '/');
+      if (!slash)
+        continue;
+
+      rootlen = (size_t)(slash - recfile);
+      if (rootlen >= sizeof(usb_root))
+        continue;
+
+      memcpy(usb_root, recfile, rootlen);
+      usb_root[rootlen] = '\0';
+
+      if (dvr_usb_storage_check_mount_identity(
+              usb_root, &detected_id) != 1) {
+        tvhwarn(LS_DVR,
+                "G3BD USB monitoring: original USB mount unavailable: %s",
+                recfile);
+        continue;
+      }
+
+      rootfd = dvr_usb_secure_open_root(usb_root);
+      if (rootfd < 0) {
+        tvhwarn(LS_DVR,
+                "G3BD USB monitoring: cannot open USB root: %s",
+                recfile);
+        continue;
+      }
+
+      verified =
+          dvr_usb_secure_root_matches_id(rootfd, detected_id) &&
+          dvr_usb_secure_root_is_current(rootfd, usb_root) &&
+          dvr_usb_secure_volume_token_read(
+              rootfd, actual_token) == 0 &&
+          strcmp(actual_token, expected_token) == 0;
+
+      close(rootfd);
+
+      if (!verified) {
+        tvhwarn(LS_DVR,
+                "G3BD USB monitoring: volume identity mismatch: %s",
+                recfile);
+        continue;
+      }
+
+      if (tvh_vfs_fsid_build(usb_root, &usb_stat, &usb_fsid) ||
+          tvh_vfs_fsid_build(recfile, NULL, &rec_fsid) ||
+          !tvh_vfs_fsid_match(&usb_fsid, &rec_fsid)) {
+        tvhwarn(LS_DVR,
+                "G3BD USB monitoring: filesystem mismatch: %s",
+                recfile);
+        continue;
+      }
+
+      available = (int64_t)usb_stat.f_frsize *
+                  (int64_t)usb_stat.f_bavail;
+      required = MIB(
+          de->de_config->dvr_cleanup_threshold_free);
+
+      if (available < required)
+        tvhwarn(LS_DVR,
+                "G3BD USB LOW SPACE: available=%"PRId64
+                " MiB required=%"PRId64" MiB",
+                TOMIB(available), TOMIB(required));
+      else
+        tvhtrace(LS_DVR,
+                 "G3BD USB space OK: available=%"PRId64
+                 " MiB required=%"PRId64" MiB",
+                 TOMIB(available), TOMIB(required));
+    }
+  }
+
   dvr_disk_space_config_idx++;
   if (dvr_disk_space_config_idx > dvr_disk_space_config_size)
     dvr_disk_space_config_idx = 1;
@@ -334,6 +463,10 @@ dvr_disk_space_check()
       continue;
 
     dvfs = dvr_vfs_find(NULL, &fsid);
+    if (!dvfs) {
+      tvhwarn(LS_DVR, "G3BD VFS filesystem entry unavailable");
+      continue;
+    }
 
     availBytes = diskdata.f_frsize * (int64_t)diskdata.f_bavail;
     usedBytes = dvfs->used_size;
@@ -347,6 +480,17 @@ dvr_disk_space_check()
         if (de->de_sched_state != DVR_RECORDING || !de->de_config || de->de_config != cfg)
           continue;
 
+        /* G3BD-P43 filesystem isolation */
+        {
+          const char *recfile = dvr_get_filename(de);
+          tvh_fsid_t recfsid;
+
+          if (!recfile ||
+              tvh_vfs_fsid_build(recfile, NULL, &recfsid) ||
+              !tvh_vfs_fsid_match(&fsid, &recfsid))
+            continue;
+        }
+
         if (availBytes < requiredBytes) {
           tvhwarn(LS_DVR,"running out of free disk space for dvr config \"%s\", required free space \"%"PRId64" MiB\", current free space \"%"PRId64" MiB\"",
                   cfg != dvr_config_find_by_name(NULL) ? cfg->dvr_config_name : "Default profile",
@@ -358,7 +502,7 @@ dvr_disk_space_check()
         }
 
         /* only cleanup one directory at the time as the system needs time to delete the actual files */
-        dvr_disk_space_cleanup(de->de_config, 1);
+        dvr_disk_space_cleanup(de->de_config, 1, cfg->dvr_storage);
         cleanupDone = 1;
         dvr_disk_space_config_idx = idx;
         break;
@@ -449,6 +593,50 @@ dvr_get_disk_space_cb(void *aux)
  * Check the available disk space for a new recording.
  * If '0' (= error or below configured minimum), a new recording should not be started.
  */
+
+/*
+ * G3BD: Check space on a selected recording destination.
+ *
+ * Non-destructive: never invokes automatic cleanup.
+ * The original DVR check remains unchanged.
+ */
+int
+dvr_vfs_rec_start_check_path(dvr_config_t *cfg, const char *path)
+{
+  struct statvfs diskdata;
+  dvr_vfs_t *dvfs;
+  tvh_fsid_t fsid;
+  int64_t availBytes, requiredBytes, usedBytes, maximalBytes;
+
+  lock_assert(&global_lock);
+
+  if (!cfg || !cfg->dvr_enabled || !path || !path[0])
+    return 0;
+
+  if (tvh_vfs_fsid_build(path, &diskdata, &fsid))
+    return 0;
+
+  availBytes = diskdata.f_frsize * (int64_t)diskdata.f_bavail;
+  requiredBytes = MIB(cfg->dvr_cleanup_threshold_free);
+
+  if (availBytes < requiredBytes)
+    return 0;
+
+  if (cfg->dvr_cleanup_threshold_used) {
+    dvfs = dvr_vfs_find(NULL, &fsid);
+    if (!dvfs)
+      return 0;
+
+    usedBytes = dvfs->used_size;
+    maximalBytes = MIB(cfg->dvr_cleanup_threshold_used);
+
+    if (usedBytes > maximalBytes)
+      return 0;
+  }
+
+  return 1;
+}
+
 int
 dvr_vfs_rec_start_check(dvr_config_t *cfg)
 {
@@ -471,7 +659,7 @@ dvr_vfs_rec_start_check(dvr_config_t *cfg)
 
   if (availBytes < requiredBytes || ((maximalBytes < usedBytes) && cfg->dvr_cleanup_threshold_used)) {
     /* Not enough space to start recording, check if cleanup helps */
-    cleanedBytes = dvr_disk_space_cleanup(cfg, 0);
+    cleanedBytes = dvr_disk_space_cleanup(cfg, 0, cfg->dvr_storage);
     if (cleanedBytes == -1)
       return 0;
     else if (cleanedBytes == -2)    // Disk stats may be unreliable, continue anyway

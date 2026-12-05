@@ -134,6 +134,7 @@ typedef struct mk_muxer {
   char *title;
 
   int webm;
+  int g3bd_init_ok; /* G3BD-P82 */
   int dvbsub_reorder;
   int dvbsub_skip;
 
@@ -1336,7 +1337,10 @@ mk_mux_close(mk_muxer_t *mk)
 	       mk->filename, strerror(errno));
     }
 
-    if(close(mk->fd)) {
+    /* G3BD-P82: invalidate descriptor before closing it. */
+    int fd = mk->fd;
+    mk->fd = -1;
+    if(close(fd)) {
       mk->error = errno;
       tvherror(LS_MKV, "%s: Unable to close the file descriptor, close failed -- %s",
 	       mk->filename, strerror(errno));
@@ -1415,6 +1419,8 @@ mkv_muxer_init(muxer_t *m, streaming_start_t *ss, const char *name)
 
   htsbuf_queue_flush(&q);
 
+  /* G3BD-P82: finalize only a successfully initialized MKV. */
+  mk->g3bd_init_ok = mk->error == 0;
   return mk->error;
 }
 
@@ -1471,6 +1477,54 @@ mkv_muxer_open_stream(muxer_t *m, int fd)
 /**
  * Open a file
  */
+/*
+ * G3BD-P57: adopt a securely opened file descriptor.
+ *
+ * Success: muxer owns fd.
+ * Failure: caller retains fd.
+ * Preserve regular MKV file-mode semantics.
+ */
+static int
+mkv_muxer_open_fd(muxer_t *m, int fd, const char *filename)
+{
+  mk_muxer_t *mk = (mk_muxer_t *)m;
+  struct stat st;
+  char *name;
+  int permissions = mk->m_config.m_file_permissions;
+
+  if (fd < 0 || !filename)
+    return -1;
+
+  /* G3BD-P83: distinguish fstat failure from non-regular FD. */
+  if (fstat(fd, &st) != 0) {
+    mk->m_errors++;
+    return -1;
+  }
+  if (!S_ISREG(st.st_mode)) {
+    errno = EINVAL;
+    mk->m_errors++;
+    return -1;
+  }
+
+  name = strdup(filename);
+  if (!name) {
+    mk->m_errors++;
+    return -1;
+  }
+
+  if (fchmod(fd, permissions))
+    tvhwarn(LS_MKV, "%s: Unable to change permissions -- %s",
+            filename, strerror(errno));
+
+  mk->filename = name;
+  mk->fd = fd;
+  mk->cluster_maxsize = 2000000;
+  mk->seekable = 1;
+  mk->totduration = 0;
+
+  return 0;
+}
+
 static int
 mkv_muxer_open_file(muxer_t *m, const char *filename)
 {
@@ -1562,14 +1616,36 @@ mkv_muxer_close(muxer_t *m)
 {
   mk_muxer_t *mk = (mk_muxer_t*)m;
 
-  if(mk_mux_close(mk)) {
-    mk->m_errors++;
-    return -1;
+  /* G3BD-P82: avoid finalizing an uninitialized container. */
+  int ret = 0;
+
+  if (mk->fd >= 0) {
+    if (mk->g3bd_init_ok) {
+      if (mk_mux_close(mk))
+        ret = -1;
+    } else if (mk->seekable) {
+      int fd = mk->fd;
+      mk->fd = -1;
+      if (close(fd)) {
+        mk->error = errno;
+        tvherror(LS_MKV,
+                 "Unable to close uninitialized recording -- %s",
+                 strerror(errno));
+        ret = -1;
+      }
+    }
   }
 
+  if (mk->error)
+    ret = -1;
+
+  mk->g3bd_init_ok = 0;
   pktref_clear_queue(&mk->holdq);
 
-  return 0;
+  if (ret)
+    mk->m_errors++;
+
+  return ret;
 }
 
 
@@ -1613,6 +1689,7 @@ mkv_muxer_create(const muxer_config_t *m_cfg,
   mk = calloc(1, sizeof(mk_muxer_t));
   mk->m_open_stream  = mkv_muxer_open_stream;
   mk->m_open_file    = mkv_muxer_open_file;
+  mk->m_open_fd      = mkv_muxer_open_fd;
   mk->m_mime         = mkv_muxer_mime;
   mk->m_init         = mkv_muxer_init;
   mk->m_reconfigure  = mkv_muxer_reconfigure;

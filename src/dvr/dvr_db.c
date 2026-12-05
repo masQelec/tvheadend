@@ -43,6 +43,35 @@ static mtimer_t dvr_dbus_timer;
 static mtimer_t dvr_fanart_timer;
 static string_list_t *dvr_fanart_to_prefetch;
 
+/* G3BD-P136: fail-closed deletion barrier for experimental USB media.
+ * This is deliberately NOT the final identity-checked USB deletion API.
+ * Never discard DVR metadata while a protected USB file might still exist.
+ */
+static int
+g3bd_dvr_usb_delete_protected(const dvr_entry_t *de)
+{
+  htsmsg_field_t *field;
+  htsmsg_t *file;
+  const char *filename, *token;
+
+  if (!de || !de->de_files)
+    return 0;
+
+  HTSMSG_FOREACH(field, de->de_files) {
+    file = htsmsg_field_get_map(field);
+    if (!file)
+      continue;
+    filename = htsmsg_get_str(file, "filename");
+    token = htsmsg_get_str(file, "g3bd_usb_volume_id");
+    if (token && token[0])
+      return 1;
+    /* Also block records whose marker was omitted or corrupted. */
+    if (filename && !strncmp(filename, "/var/media/", 11))
+      return 1;
+  }
+  return 0;
+}
+
 static void dvr_entry_deferred_destroy(dvr_entry_t *de);
 static void dvr_entry_set_timer(dvr_entry_t *de);
 static void dvr_timer_rerecord(void *aux);
@@ -562,6 +591,13 @@ dvr_entry_retention_timer(dvr_entry_t *de)
   uint32_t retention = dvr_entry_get_retention_days(de);
   int save;
 
+  /* P136: never trigger file or metadata retention deletion for USB. */
+  if (g3bd_dvr_usb_delete_protected(de)) {
+    tvhwarn(LS_DVR, "G3BD P136: USB retention deferred; safe deletion not implemented");
+    gtimer_disarm(&de->de_timer);
+    return;
+  }
+
   if ((removal > 0 || retention == 0) && removal < DVR_REM_SPACE && dvr_get_filesize(de, 0) > 0) {
     stop = time_t_out_of_range((int64_t)de->de_stop + removal * (int64_t)86400);
     if (stop > gclk()) {
@@ -571,6 +607,15 @@ dvr_entry_retention_timer(dvr_entry_t *de)
     save = 0;
     if (dvr_get_filename(de))
       save = dvr_entry_delete(de);                // delete actual file
+    /* G3BD-P142: preserve the database entry after a failed unlink. */
+    if (save < 0) {
+      dvr_entry_changed(de);
+      tvhwarn(LS_DVR, "G3BD P147: retention file removal failed; keeping DVR entry for retry");
+      /* Retain the database record and retry later. A disarmed timer
+       * would leave a transient disk/permission failure unresolved. */
+      dvr_entry_retention_arm(de, dvr_timer_remove_files, gclk() + 3600);
+      return;
+    }
     if (dvr_entry_delete_retention_expired(de)) { // in case retention was postponed (retention < removal)
       dvr_entry_deferred_destroy(de);             // also remove database entry
       return;
@@ -1123,7 +1168,11 @@ dvr_entry_create(const char *uuid, htsmsg_t *conf, int clone)
    * Note: this check has to be done _after_ insert in to de_global_link
    * otherwise the destroy will abort.
    */
-  if (_dvr_duplicate_event(de)) {
+  /* G3BD-P141: never declare a USB entry discarded when P136
+   * refuses its persistent destruction. Keep it visible at startup.
+   */
+  if (_dvr_duplicate_event(de) &&
+      !g3bd_dvr_usb_delete_protected(de)) {
       tvhtrace(LS_DVR, "Entry was duplicate for %s \"%s\" on \"%s\" start time %"PRId64", "
           "scheduled for recording by \"%s\"",
           idnode_uuid_as_str(&de->de_id, ubuf),
@@ -1147,6 +1196,13 @@ dvr_entry_create(const char *uuid, htsmsg_t *conf, int clone)
           lang_str_get(de->de_title, NULL), DVR_CH_NAME(de),
           (int64_t)de2->de_start, de->de_creator ?: "",
           idnode_uuid_as_str(&de2->de_id, ubuf2));
+        /* G3BD-P141: a protected USB record must remain reachable.
+         * P136 prevents destroy, so do not falsely report NULL.
+         */
+        if (g3bd_dvr_usb_delete_protected(de)) {
+          tvhwarn(LS_DVR, "G3BD P141: protected USB duplicate retained at startup");
+          continue;
+        }
         dvr_entry_destroy(de, 1);
         return NULL;
       }
@@ -2078,13 +2134,24 @@ dvr_entry_create_by_autorec(int enabled, epg_broadcast_t *e, dvr_autorec_entry_t
    * so that our max schedules check will be correct.
    */
   if (replace) {
+    /* P140: never schedule a replacement if the previous entry cannot
+     * be deleted. Otherwise the old and new recordings coexist.
+     */
+    if (g3bd_dvr_usb_delete_protected(replace)) {
+      tvhwarn(LS_DVR, "G3BD P140: autorec replacement deferred for protected USB recording");
+      return;
+    }
     tvhinfo(LS_DVR, "Autorecord \"%s\" Replacing existing dvr recording entry of \"%s\" on %s @ start %s with recording on %s @ start %s",
             dae->dae_name, lang_str_get(e->title, NULL),
             DVR_CH_NAME(replace),
             gmtime2local(replace->de_bcast->start, t1buf, sizeof t1buf),
             e->channel ? channel_get_name(e->channel, channel_blank_name) : channel_blank_name,
             gmtime2local(e->start, t2buf, sizeof t2buf));
-    dvr_entry_delete(replace);
+    if (dvr_entry_delete(replace) < 0) {
+      dvr_entry_changed(replace);
+      tvhwarn(LS_DVR, "G3BD P142: autorec replacement deferred after file removal error");
+      return;
+    }
     dvr_entry_destroy(replace, 1);
   }
 
@@ -2180,6 +2247,16 @@ void
 dvr_entry_destroy(dvr_entry_t *de, int delconf)
 {
   char ubuf[UUID_HEX_SIZE];
+
+  /* Last line of defence: callers may bypass dvr_entry_delete(). */
+  /* P140: delconf=0 is in-memory teardown (including service shutdown).
+   * Never block it: dvr_entry_done() iterates until the list is empty.
+   * Persistent USB records remain on disk when delconf is zero.
+   */
+  if (delconf && g3bd_dvr_usb_delete_protected(de)) {
+    tvhwarn(LS_DVR, "G3BD P140: refusing persistent USB DVR deletion");
+    return;
+  }
 
   idnode_save_check(&de->de_id, delconf);
 
@@ -2670,9 +2747,15 @@ dosave:
      * it.
      */
     if (dvr_autorec_entry_can_be_purged(de)) {
-        dvr_entry_assign_broadcast(de, NULL);
-        dvr_entry_destroy(de, 1);
-        de = NULL;
+        /* G3BD-P139: preserve the entry and its broadcast when deletion
+         * is blocked; returning NULL would misrepresent a live entry. */
+        if (!g3bd_dvr_usb_delete_protected(de)) {
+          dvr_entry_assign_broadcast(de, NULL);
+          dvr_entry_destroy(de, 1);
+          de = NULL;
+        } else {
+          tvhwarn(LS_DVR, "G3BD P139: autorec purge deferred for USB DVR entry");
+        }
     }
   }
 
@@ -2735,7 +2818,11 @@ dvr_event_replaced(epg_broadcast_t *e, epg_broadcast_t *new_e)
 
     /* If this was created by autorec - just remove it, it'll get recreated */
     if (de->de_autorec) {
-
+      /* P140: do not detach an EPG reference if P136 will block destroy. */
+      if (g3bd_dvr_usb_delete_protected(de)) {
+        tvhwarn(LS_DVR, "G3BD P140: EPG replacement deferred for protected USB recording");
+        continue;
+      }
       dvr_entry_assign_broadcast(de, NULL);
       dvr_entry_destroy(de, 1);
 
@@ -3100,6 +3187,19 @@ dvr_stop_recording(dvr_entry_t *de, int stopcode, int saveconf, int clone)
 
   if (!clone)
     dvr_rec_unsubscribe(de);
+
+  /*
+   * G3BD-P152D89:
+   * dvr_rec_unsubscribe() waits for the recording thread.
+   * During its epilog, a write or close failure may update
+   * de_last_error after the caller captured stopcode.
+   *
+   * Preserve that late failure on a normal stop.
+   * Explicit non-OK stop reasons retain their own code.
+   */
+  if (stopcode == SM_CODE_OK &&
+      de->de_last_error != SM_CODE_OK)
+    stopcode = de->de_last_error;
 
   de->de_dont_reschedule = 1;
 
@@ -5291,6 +5391,11 @@ dvr_get_files_details(dvr_entry_t *de, time_t *files_start, time_t *files_stop, 
 int
 dvr_entry_delete(dvr_entry_t *de)
 {
+  /* No path-based unlink of experimental USB files. */
+  if (g3bd_dvr_usb_delete_protected(de)) {
+    tvhwarn(LS_DVR, "G3BD P136: USB deletion blocked until volume-verified API exists");
+    return -1;
+  }
   dvr_config_t *cfg = de->de_config;
   htsmsg_t *m;
   htsmsg_field_t *f;
@@ -5299,7 +5404,7 @@ dvr_entry_delete(dvr_entry_t *de)
   const char *filename;
   char *str1, *str2;
   char tbuf[64], ubuf[UUID_HEX_SIZE], *rdir, *cmd;
-  int r, ret = 0;
+  int r, ret = 0, failed = 0;
 
   t = dvr_entry_get_start_time(de, 1);
   localtime_r(&t, &tm);
@@ -5331,15 +5436,25 @@ dvr_entry_delete(dvr_entry_t *de)
       filename = htsmsg_get_str(m, "filename");
       if (filename == NULL) continue;
       r = deferred_unlink(filename, rdir);
-      if(r && r != -ENOENT)
+      if (r && r != -ENOENT) {
+        /* G3BD-P142: retain the filename on error (including a
+         * disconnected device) so that a future retry is possible. */
         tvhwarn(LS_DVR, "Unable to remove file '%s' from disk -- %s",
-  	        filename, strerror(errno));
+  	        filename, strerror(-r));
+        failed = 1;
+        continue;
+      }
 
       cmd = de->de_config->dvr_postremove;
       if (cmd && cmd[0])
         dvr_spawn_cmd(de, cmd, filename, 0);
       htsmsg_delete_field(m, "filename");
       ret = 1;
+    }
+    if (failed) {
+      /* VFS was invalidated above; restore the surviving file entries. */
+      dvr_vfs_refresh_entry(de);
+      return -1;
     }
     de->de_file_removed = 1;
   }
@@ -5411,6 +5526,11 @@ dvr_entry_cancel(dvr_entry_t *de, int rerecord)
     return de;
   case DVR_SCHEDULED:
   case DVR_NOSTATE:
+    /* G3BD-P139: do not report destruction when P136 blocks it. */
+    if (g3bd_dvr_usb_delete_protected(de)) {
+      tvhwarn(LS_DVR, "G3BD P139: cancel cannot destroy protected USB DVR entry");
+      return de;
+    }
     dvr_entry_destroy(de, 1);
     de = NULL;
     break;
@@ -5478,12 +5598,22 @@ dvr_entry_cancel_delete_remove(dvr_entry_t *de, int rerecord, int _delete)
   dvr_autorec_entry_t *dae = de->de_autorec;
   int save;
 
+  if (g3bd_dvr_usb_delete_protected(de)) {
+    tvhwarn(LS_DVR, "G3BD P136: user requested USB deletion is not yet supported");
+    return;
+  }
+
   switch(de->de_sched_state) {
   case DVR_RECORDING:
     dvr_stop_recording(de, SM_CODE_ABORTED, 1, 0);
   case DVR_MISSED_TIME:
   case DVR_COMPLETED:
     save = dvr_entry_delete(de);                           /* Remove files */
+    if (save < 0) {
+      dvr_entry_changed(de);
+      tvhwarn(LS_DVR, "G3BD P142: manual DVR deletion failed; retaining metadata");
+      return;
+    }
     if (_delete || dvr_entry_delete_retention_expired(de)) /* In case retention was postponed (retention < removal) */
       dvr_entry_destroy(de, 1);                            /* Delete database */
     else if (save) {

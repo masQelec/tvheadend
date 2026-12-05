@@ -112,7 +112,8 @@ struct service;
 
 typedef struct muxer {
   int         (*m_open_stream)(struct muxer *, int fd);                 /* Open for socket streaming */
-  int         (*m_open_file)  (struct muxer *, const char *filename);   /* Open for file storage */
+  int         (*m_open_file)  (struct muxer *, const char *filename);
+  int         (*m_open_fd)    (struct muxer *, int fd, const char *filename); /* G3BD-P54 */   /* Open for file storage */
   const char* (*m_mime)       (struct muxer *,                          /* Figure out the mimetype */
 			       const struct streaming_start *);
   int         (*m_init)       (struct muxer *,                          /* Init The muxer with streams */
@@ -161,6 +162,18 @@ void muxer_hints_free(muxer_hints_t *hints);
 /* Wrapper functions */
 static inline int muxer_open_file (muxer_t *m, const char *filename)
   { if(m && filename) return m->m_open_file(m, filename); return -1; }
+
+/*
+ * G3BD-P54: file-mode muxer from an already opened descriptor.
+ * Implementations must preserve regular file semantics.
+ */
+static inline int
+muxer_open_fd(muxer_t *m, int fd, const char *filename)
+{
+  if (m && m->m_open_fd && fd >= 0 && filename)
+    return m->m_open_fd(m, fd, filename);
+  return -1;
+}
 
 static inline int muxer_open_stream (muxer_t *m, int fd)
   { if(m && fd >= 0) return m->m_open_stream(m, fd); return -1; }

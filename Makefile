@@ -348,6 +348,7 @@ SRCS-2 += \
 
 SRCS-2 += \
 	src/dvr/dvr_db.c \
+	src/dvr/dvr_usb_storage.c src/dvr/dvr_usb_secure_open.c \
 	src/dvr/dvr_rec.c \
 	src/dvr/dvr_autorec.c \
 	src/dvr/dvr_timerec.c \

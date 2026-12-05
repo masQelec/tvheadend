@@ -18,12 +18,17 @@
  */
 
 #include <sys/stat.h>
+#include <errno.h>
+#include <unistd.h>
+#include <string.h>
 #include <ctype.h>
 
 #include "tvheadend.h"
 #include "streaming.h"
 #include "tcp.h"
 #include "dvr.h"
+#include "dvr_usb_storage.h"
+#include "dvr_usb_secure_open.h"
 #include "spawn.h"
 #include "service.h"
 #include "htsp_server.h"
@@ -1108,8 +1113,27 @@ static char *dvr_find_next_path_component(char *path)
  * - avoid duplicate filenames
  *
  */
+/*
+ * G3BD-P73: recording-file registration separated from
+ * pathname generation. The existing call order is preserved.
+ */
+static void
+dvr_rec_register_filename(dvr_entry_t *de, const char *filename)
+{
+  htsmsg_t *m;
+
+  if (de->de_files == NULL)
+    de->de_files = htsmsg_create_list();
+
+  m = htsmsg_create_map();
+  htsmsg_add_str(m, "filename", filename);
+  htsmsg_add_msg(de->de_files, NULL, m);
+}
+
 static int
-pvr_generate_filename(dvr_entry_t *de, const streaming_start_t *ss)
+pvr_generate_filename(dvr_entry_t *de, const streaming_start_t *ss,
+                      const char *storage, int create_dirs,
+                      char *result, size_t result_size)
 {
   char filename[PATH_MAX];
   char path[PATH_MAX + 1];
@@ -1122,7 +1146,6 @@ pvr_generate_filename(dvr_entry_t *de, const streaming_start_t *ss)
   char *s, *x, *fmtstr, *dirsep;
   struct tm tm;
   dvr_config_t *cfg;
-  htsmsg_t *m;
   size_t l, j, k;
   long max;
   int dir_dosubs;
@@ -1131,7 +1154,7 @@ pvr_generate_filename(dvr_entry_t *de, const streaming_start_t *ss)
     return -1;
 
   cfg = de->de_config;
-  if (tvh_str_default(cfg->dvr_storage, NULL) == NULL)
+  if (tvh_str_default(storage, NULL) == NULL)
     return -1;
 
   dir_dosubs = de->de_directory == NULL ||
@@ -1140,7 +1163,7 @@ pvr_generate_filename(dvr_entry_t *de, const streaming_start_t *ss)
 
   localtime_r(&de->de_start, &tm);
 
-  strlcpy(path, cfg->dvr_storage, sizeof(path));
+  strlcpy(path, storage, sizeof(path));
   l = strlen(path);
   if (l + 1 >= sizeof(path)) {
     tvherror(LS_DVR, "wrong storage path");
@@ -1225,10 +1248,17 @@ pvr_generate_filename(dvr_entry_t *de, const streaming_start_t *ss)
     dirsep = path + l;
   }
   htsstr_unescape_to(path, filename, sizeof(filename));
-  if (makedirs(LS_DVR, filename,
+  /* G3BD-P64: USB directories created through dirfd. */
+  if (create_dirs &&
+      makedirs(LS_DVR, filename,
                cfg->dvr_muxcnf.m_directory_permissions, 0, -1, -1) != 0)
     return -1;
-  max = pathconf(filename, _PC_NAME_MAX);
+  /* G3BD-P65: directories may not exist in secure USB mode. */
+  if (create_dirs)
+    max = pathconf(filename, _PC_NAME_MAX);
+  else
+    max = MIN(NAME_MAX, 255);
+
   if (max < 8)
     max = NAME_MAX;
   if (max > 255 && cfg->dvr_windows_compatible_filenames)
@@ -1291,9 +1321,16 @@ cut1:
       }
     }
 
+    /* G3BD-P76: only ENOENT identifies a free candidate. */
     if (stat(path, &st) == -1) {
-      tvhdebug(LS_DVR, "File \"%s\" -- %s -- Using for recording",
-	       path, strerror(errno));
+      if (errno != ENOENT) {
+        tvherror(LS_DVR,
+                 "Unable to check recording path '%s': %s",
+                 path, strerror(errno));
+        free(lastpath);
+        return -1;
+      }
+      tvhdebug(LS_DVR, "Recording filename available: %s", path);
       break;
     }
 
@@ -1305,11 +1342,9 @@ cut1:
   }
 
   free(lastpath);
-  if (de->de_files == NULL)
-    de->de_files = htsmsg_create_list();
-  m = htsmsg_create_map();
-  htsmsg_add_str(m, "filename", path);
-  htsmsg_add_msg(de->de_files, NULL, m);
+  /* G3BD-P74: return candidate without registering it. */
+  if (!result || strlcpy(result, path, result_size) >= result_size)
+    return -1;
 
   return 0;
 }
@@ -1356,6 +1391,139 @@ dvr_rec_set_state(dvr_entry_t *de, dvr_rs_state_t newstate, int error)
   dvr_entry_set_state(de, de->de_sched_state, newstate, error);
 }
 
+/*
+ * G3BD-P130: experimental USB recording open path.
+ * This feature is deliberately OFF unless the laboratory service is started
+ * with G3BD_DVR_USB_EXPERIMENTAL=1. Do not enable on a production DVR:
+ * removal, mount-identity persistence, and failure lifecycle are pending.
+ *
+ * Returns 1 when muxer adopts an opened USB FD, 0 when USB is unavailable
+ * or fails the non-destructive space check, -1 on an attempted USB open error.
+ */
+static int
+dvr_rec_usb_open_experimental(dvr_entry_t *de, const streaming_start_t *ss,
+                              muxer_t *muxer, char *filename, size_t size,
+                              char volume_token[33])
+{
+  char mountpoint[PATH_MAX];
+  const char *enable, *relative;
+  int detection, rootfd, fd, n, err;
+  unsigned long expected_mount_id = 0;
+  unsigned long current_mount_id = 0;
+  size_t mlen;
+  dvr_config_t *cfg = de->de_config;
+
+  enable = getenv("G3BD_DVR_USB_EXPERIMENTAL");
+  if (!enable || strcmp(enable, "1") != 0)
+    return 0;
+
+  detection = dvr_usb_storage_detect_identity(
+        mountpoint, sizeof(mountpoint),
+        &expected_mount_id);
+  if (detection <= 0) {
+    if (detection < 0)
+      tvhwarn(LS_DVR, "G3BD USB: detection failed; use configured storage");
+    return 0;
+  }
+
+  if (!dvr_vfs_rec_start_check_path(cfg, mountpoint)) {
+    tvhwarn(LS_DVR, "G3BD USB: space check failed at %s", mountpoint);
+    return 0;
+  }
+
+  rootfd = dvr_usb_secure_open_root(mountpoint);
+  if (rootfd < 0) {
+    tvherror(LS_DVR, "G3BD USB: mount changed before secure open: %s", mountpoint);
+    return -1;
+  }
+
+  if (!(dvr_usb_storage_check_mount_identity(
+          mountpoint, &current_mount_id) == 1 &&
+        current_mount_id == expected_mount_id &&
+        dvr_usb_secure_root_matches_id(rootfd, expected_mount_id) &&
+        dvr_usb_secure_root_is_current(rootfd, mountpoint))) {
+    tvherror(LS_DVR, "G3BD USB: selected mount is no longer current");
+    close(rootfd);
+    return -1;
+  }
+
+  /* Marker is created on the USB only after verifying the mounted root. */
+  if (dvr_usb_secure_volume_token(rootfd, volume_token) != 0 ||
+      !(dvr_usb_storage_check_mount_identity(
+          mountpoint, &current_mount_id) == 1 &&
+        current_mount_id == expected_mount_id &&
+        dvr_usb_secure_root_matches_id(rootfd, expected_mount_id) &&
+        dvr_usb_secure_root_is_current(rootfd, mountpoint))) {
+    tvherror(LS_DVR, "G3BD USB: unable to verify persistent volume token");
+    close(rootfd);
+    return -1;
+  }
+
+  mlen = strlen(mountpoint);
+  for (n = 0; n < 32; n++) {
+    if (pvr_generate_filename(de, ss, mountpoint, 0, filename, size)) {
+      tvherror(LS_DVR, "G3BD USB: filename generation failed");
+      close(rootfd);
+      return -1;
+    }
+    if (strncmp(filename, mountpoint, mlen) || filename[mlen] != '/' ||
+        filename[mlen + 1] == '\0') {
+      tvherror(LS_DVR, "G3BD USB: generated path outside mount");
+      close(rootfd);
+      return -1;
+    }
+    relative = filename + mlen + 1;
+    fd = dvr_usb_secure_open_at(rootfd, relative,
+             cfg->dvr_muxcnf.m_directory_permissions,
+             cfg->dvr_muxcnf.m_file_permissions);
+    if (fd >= 0) {
+      /* Recheck after create: a replaced mount must not be accepted. */
+      if (!(dvr_usb_storage_check_mount_identity(
+          mountpoint, &current_mount_id) == 1 &&
+        current_mount_id == expected_mount_id &&
+        dvr_usb_secure_root_matches_id(rootfd, expected_mount_id) &&
+        dvr_usb_secure_root_is_current(rootfd, mountpoint))) {
+        tvherror(LS_DVR, "G3BD USB: mount changed during file creation");
+        err = ESTALE;
+      } else if (muxer_open_fd(muxer, fd, filename) == 0) {
+        close(rootfd);
+        tvhinfo(LS_DVR, "G3BD USB: recording opened on %s", mountpoint);
+        return 1;
+      } else {
+        err = errno ? errno : EIO;
+      }
+      /*
+       * G3BD-P152D12: fail closed without path-based rollback.
+       * A pathname can be replaced between inode verification and unlink.
+       * On failed adoption the caller still owns fd. Close it, but never
+       * unlink a potentially replaced pathname.
+       *
+       * An unadopted file may remain on the selected USB filesystem.
+       * Its pathname is diagnostic only and may subsequently change.
+       */
+      tvhwarn(LS_DVR,
+              "G3BD USB: file not adopted; no unlink attempted: %s",
+              filename);
+      close(fd);
+      close(rootfd);
+      errno = err;
+      tvherror(LS_DVR, "G3BD USB: opened file not adopted by muxer");
+      return -1;
+    }
+    if (errno != EEXIST) {
+      err = errno;
+      close(rootfd);
+      errno = err;
+      tvherror(LS_DVR, "G3BD USB: secure open failed: %s", strerror(err));
+      return -1;
+    }
+    /* The name now exists; generate a different candidate next time. */
+  }
+  close(rootfd);
+  tvherror(LS_DVR, "G3BD USB: exhausted unique recording names");
+  return -1;
+}
+
 /**
  *
  */
@@ -1373,6 +1541,9 @@ dvr_rec_start(dvr_entry_t *de, const streaming_start_t *ss)
   muxer_t *muxer;
   struct stat st;
   int i;
+  char generated_filename[PATH_MAX];
+  char usb_volume_token[33] = {0};
+
 
   if (!cfg) {
     dvr_rec_fatal_error(de, "Unable to determine config profile");
@@ -1382,16 +1553,6 @@ dvr_rec_start(dvr_entry_t *de, const streaming_start_t *ss)
   if (!prch) {
     dvr_rec_fatal_error(de, "Unable to determine stream profile");
     return -1;
-  }
-
-  if (stat(cfg->dvr_storage, &st) || !S_ISDIR(st.st_mode)) {
-    dvr_rec_fatal_error(de, "Unable to create file in directory '%s", cfg->dvr_storage);
-    return -1;
-  }
-
-  if (!dvr_vfs_rec_start_check(cfg)) {
-    dvr_rec_fatal_error(de, "Not enough free disk space");
-    return SM_CODE_NO_SPACE;
   }
 
   if (!(muxer = prch->prch_muxer)) {
@@ -1407,16 +1568,43 @@ dvr_rec_start(dvr_entry_t *de, const streaming_start_t *ss)
     return -1;
   }
 
-  if(pvr_generate_filename(de, ss) != 0) {
-    dvr_rec_fatal_error(de, "Unable to create file");
+  /* USB is experimental and opt-in; the normal internal path is unchanged. */
+  i = dvr_rec_usb_open_experimental(de, ss, muxer,
+                                    generated_filename,
+                                    sizeof(generated_filename),
+                                    usb_volume_token);
+  if (i < 0) {
+    dvr_rec_fatal_error(de, "Unable to open experimental USB recording");
     return -1;
   }
-
-  if(muxer_open_file(muxer, dvr_get_filename(de))) {
-    dvr_rec_fatal_error(de, "Unable to open file");
-    return -1;
+  if (i == 0) {
+    if (stat(cfg->dvr_storage, &st) || !S_ISDIR(st.st_mode)) {
+      dvr_rec_fatal_error(de, "Unable to create file in directory '%s'", cfg->dvr_storage);
+      return -1;
+    }
+    if (!dvr_vfs_rec_start_check(cfg)) {
+      dvr_rec_fatal_error(de, "Not enough free disk space");
+      return SM_CODE_NO_SPACE;
+    }
+    if (pvr_generate_filename(de, ss, cfg->dvr_storage, 1,
+                              generated_filename,
+                              sizeof(generated_filename))) {
+      dvr_rec_fatal_error(de, "Unable to create file");
+      return -1;
+    }
+    if (muxer_open_file(muxer, generated_filename)) {
+      dvr_rec_fatal_error(de, "Unable to open file");
+      return -1;
+    }
   }
 
+  dvr_rec_register_filename(de, generated_filename);
+  if (i == 1) {
+    htsmsg_field_t *last = htsmsg_field_last(de->de_files);
+    htsmsg_t *file_map = last ? htsmsg_field_get_map(last) : NULL;
+    if (file_map)
+      htsmsg_add_str(file_map, "g3bd_usb_volume_id", usb_volume_token);
+  }
   dvr_vfs_refresh_entry(de);
 
   ss_copy = streaming_start_copy(ss);
@@ -1955,10 +2143,7 @@ dvr_thread(void *aux)
        } else if(sm->sm_code == 0) {
 	 // Recording is completed
 
-	dvr_entry_set_state(de, de->de_sched_state, de->de_rec_state, SM_CODE_OK);
-	tvhinfo(LS_DVR, "Recording completed: \"%s\"",
-	        dvr_get_filename(de) ?: lang_str_get(de->de_title, NULL));
-
+	/* G3BD-P152D56: success only after muxer close. */
         goto fin;
 
       } else if (de->de_last_error != sm->sm_code) {
@@ -1974,6 +2159,15 @@ fin:
         if (!dvr_thread_global_lock(de, &run))
           break;
         dvr_thread_epilog(de, postproc);
+        /* Do not replace an existing failure with success. */
+        if (sm->sm_code == SM_CODE_OK &&
+            de->de_last_error == SM_CODE_OK) {
+          dvr_entry_set_state(de, de->de_sched_state,
+                              de->de_rec_state, SM_CODE_OK);
+          tvhinfo(LS_DVR, "Recording completed: \"%s\"",
+                  dvr_get_filename(de) ?:
+                  lang_str_get(de->de_title, NULL));
+        }
         dvr_thread_global_unlock(de);
 	start_time = 0;
 	started = 0;
@@ -2100,8 +2294,33 @@ dvr_thread_epilog(dvr_entry_t *de, const char *dvr_postproc)
   if (prch == NULL)
     return;
 
-  muxer_close(prch->prch_muxer);
-  muxer_destroy(prch->prch_muxer);
+  /*
+   * G3BD-P152D56:
+   * A successful stream stop does not prove that the file
+   * was written and finalized successfully.
+   *
+   * Some muxers report write failures through m_errors
+   * rather than through the packet-writing return value.
+   */
+  {
+    muxer_t *muxer = prch->prch_muxer;
+    int close_rc = muxer_close(muxer);
+    int write_errors = muxer->m_errors;
+
+    if (close_rc != 0 || write_errors > 0) {
+      tvherror(LS_DVR,
+               "G3BD: recording write/finalize failure: "
+               "close_rc=%d muxer_errors=%d",
+               close_rc, write_errors);
+
+      /* Preserve an earlier, more specific streaming error. */
+      if (de->de_last_error == SM_CODE_OK)
+        dvr_rec_set_state(de, DVR_RS_ERROR,
+                          SM_CODE_UNDEFINED_ERROR);
+    }
+
+    muxer_destroy(muxer);
+  }
   prch->prch_muxer = NULL;
 
   if ((f = htsmsg_field_last(de->de_files)) != NULL &&

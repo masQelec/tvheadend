@@ -164,6 +164,56 @@ audioes_muxer_open_stream(muxer_t *m, int fd)
 /**
  * Open the file and set the file descriptor
  */
+/*
+ * G3BD-P58: adopt an already opened regular file descriptor.
+ *
+ * Success: muxer owns fd and closes it.
+ * Failure: caller retains fd.
+ * Existing file-mode behaviour is preserved.
+ */
+static int
+audioes_muxer_open_fd(muxer_t *m, int fd, const char *filename)
+{
+  audioes_muxer_t *am = (audioes_muxer_t *)m;
+  struct stat st;
+  char *name;
+
+  if (fd < 0 || !filename)
+    return -1;
+
+  /* G3BD-P83: distinguish fstat failure from non-regular FD. */
+  if (fstat(fd, &st) != 0) {
+    am->am_error = errno;
+    am->m_errors++;
+    return -1;
+  }
+  if (!S_ISREG(st.st_mode)) {
+    errno = EINVAL;
+    am->am_error = EINVAL;
+    am->m_errors++;
+    return -1;
+  }
+
+  name = strdup(filename);
+  if (!name) {
+    am->am_error = ENOMEM;
+    am->m_errors++;
+    return -1;
+  }
+
+  if (fchmod(fd, am->m_config.m_file_permissions))
+    tvhwarn(LS_AUDIOES,
+            "%s: Unable to change permissions -- %s",
+            filename, strerror(errno));
+
+  am->am_seekable = 1;
+  am->am_off = 0;
+  am->am_fd = fd;
+  am->am_filename = name;
+
+  return 0;
+}
+
 static int
 audioes_muxer_open_file(muxer_t *m, const char *filename)
 {
@@ -310,6 +360,7 @@ audioes_muxer_create(const muxer_config_t *m_cfg,
   am = calloc(1, sizeof(audioes_muxer_t));
   am->m_open_stream  = audioes_muxer_open_stream;
   am->m_open_file    = audioes_muxer_open_file;
+  am->m_open_fd      = audioes_muxer_open_fd;
   am->m_mime         = audioes_muxer_mime;
   am->m_init         = audioes_muxer_init;
   am->m_reconfigure  = audioes_muxer_reconfigure;
