@@ -125,7 +125,7 @@ iptv_libav_io_end(iptv_libav_priv_t *la, int ret)
  *
  */
 static int
-iptv_libav_session(iptv_libav_priv_t *la, int *stable)
+iptv_libav_session(iptv_libav_priv_t *la, int *stable, int *input_error)
 {
   AVStream *in_stream, *out_stream;
   AVPacket pkt;
@@ -137,6 +137,7 @@ iptv_libav_session(iptv_libav_priv_t *la, int *stable)
   int64_t first_packet = 0;
 
   *stable = 0;
+  *input_error = 0;
 
   buf = av_malloc(WRITE_BUFFER_SIZE);
   if (buf == NULL)
@@ -164,6 +165,7 @@ iptv_libav_session(iptv_libav_priv_t *la, int *stable)
   ret = iptv_libav_io_end(la, ret);
   av_dict_free(&input_opts);
   if (ret < 0) {
+    *input_error = 1;
     tvherror(LS_IPTV, "libav: Could not open input: %s", av_err2str(ret));
     goto fail;
   }
@@ -171,6 +173,7 @@ iptv_libav_session(iptv_libav_priv_t *la, int *stable)
   ret = avformat_find_stream_info(la->ictx, 0);
   ret = iptv_libav_io_end(la, ret);
   if (ret < 0) {
+    *input_error = 1;
     tvherror(LS_IPTV, "libav: Unable to find stream info: %s", av_err2str(ret));
     goto fail;
   }
@@ -219,6 +222,7 @@ iptv_libav_session(iptv_libav_priv_t *la, int *stable)
     ret = av_read_frame(la->ictx, &pkt);
     ret = iptv_libav_io_end(la, ret);
     if (ret < 0) {
+      *input_error = ret != AVERROR_EOF;
       if (ret != AVERROR_EOF)
         tvherror(LS_IPTV, "libav: unable to read frame: %s", av_err2str(ret));
       break;
@@ -292,12 +296,12 @@ iptv_libav_thread(void *aux)
   iptv_libav_priv_t *la = aux;
   static const unsigned delays[] = { 0, 2, 5, 10, 20, 30 };
   unsigned attempt = 0, delay;
-  int ret = AVERROR_EXIT, stable, pending;
+  int ret = AVERROR_EXIT, stable, pending, input_error;
   int64_t until;
 
   while (atomic_get(&la->running)) {
-    ret = iptv_libav_session(la, &stable);
-    if (!atomic_get(&la->running) || !la->http_input ||
+    ret = iptv_libav_session(la, &stable, &input_error);
+    if (!atomic_get(&la->running) || !la->http_input || !input_error ||
         !iptv_libav_retryable(ret))
       break;
     if (stable)
