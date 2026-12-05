@@ -40,7 +40,7 @@ typedef struct {
   int running;
   int pause;
   int64_t io_deadline;
-  int io_timed_out;
+  int io_timed_out; /* sticky until the session ends */
   int http_input;
   int terminal_pending; /* protected by lock */
   int terminal_error;
@@ -122,7 +122,6 @@ iptv_libav_interrupt_callback(void *opaque)
 static void
 iptv_libav_io_begin(iptv_libav_priv_t *la)
 {
-  la->io_timed_out = 0;
   la->io_deadline = la->http_input ? av_gettime_relative() + 30000000LL : 0;
 }
 
@@ -130,7 +129,12 @@ static int
 iptv_libav_io_end(iptv_libav_priv_t *la, int ret)
 {
   la->io_deadline = 0;
-  if (ret < 0 && la->io_timed_out && atomic_get(&la->running))
+  /* FFmpeg can return buffered packets after the interrupt callback
+   * fires, then report AVERROR_EXIT on a subsequent read. Preserve
+   * the timeout reason across those successful reads. */
+  if (ret < 0 && la->io_timed_out && atomic_get(&la->running) &&
+      (ret == AVERROR_EXIT || ret == AVERROR_EOF ||
+       ret == AVERROR(EIO) || ret == AVERROR(ETIMEDOUT)))
     return AVERROR(ETIMEDOUT);
   return ret;
 }
@@ -152,6 +156,7 @@ iptv_libav_session(iptv_libav_priv_t *la, int *stable, int *input_error)
 
   *stable = 0;
   *input_error = 0;
+  la->io_timed_out = 0;
 
   buf = av_malloc(WRITE_BUFFER_SIZE);
   if (buf == NULL)
@@ -293,7 +298,10 @@ fail:
 static int
 iptv_libav_retryable(int ret)
 {
-  return ret == AVERROR(ETIMEDOUT) || ret == AVERROR(EIO) ||
+  /* The caller checks running and input_error before retrying.
+   * An input-side EXIT with demand still active is recoverable. */
+  return ret == AVERROR_EXIT ||
+         ret == AVERROR(ETIMEDOUT) || ret == AVERROR(EIO) ||
          ret == AVERROR(ECONNRESET) || ret == AVERROR(ECONNREFUSED) ||
          ret == AVERROR(ECONNABORTED) || ret == AVERROR(EPIPE) ||
          ret == AVERROR(ENETDOWN) || ret == AVERROR(ENETUNREACH) ||
