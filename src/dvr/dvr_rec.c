@@ -1392,10 +1392,10 @@ dvr_rec_set_state(dvr_entry_t *de, dvr_rs_state_t newstate, int error)
 }
 
 /*
- * G3BD-P130: experimental USB recording open path.
- * This feature is deliberately OFF unless the laboratory service is started
- * with G3BD_DVR_USB_EXPERIMENTAL=1. Do not enable on a production DVR:
- * removal, mount-identity persistence, and failure lifecycle are pending.
+ * G3BD: automatic USB recording selection.
+ * Prefer an eligible USB volume at recording start.
+ * Preserve configured-storage fallback when USB is unavailable or full.
+ * Secure-open failures remain fatal; never redirect mid-recording.
  *
  * Returns 1 when muxer adopts an opened USB FD, 0 when USB is unavailable
  * or fails the non-destructive space check, -1 on an attempted USB open error.
@@ -1406,16 +1406,12 @@ dvr_rec_usb_open_experimental(dvr_entry_t *de, const streaming_start_t *ss,
                               char volume_token[33])
 {
   char mountpoint[PATH_MAX];
-  const char *enable, *relative;
+  const char *relative;
   int detection, rootfd, fd, n, err;
   unsigned long expected_mount_id = 0;
   unsigned long current_mount_id = 0;
   size_t mlen;
   dvr_config_t *cfg = de->de_config;
-
-  enable = getenv("G3BD_DVR_USB_EXPERIMENTAL");
-  if (!enable || strcmp(enable, "1") != 0)
-    return 0;
 
   detection = dvr_usb_storage_detect_identity(
         mountpoint, sizeof(mountpoint),
