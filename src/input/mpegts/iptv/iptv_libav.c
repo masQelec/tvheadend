@@ -24,6 +24,7 @@
 
 #include <fcntl.h>
 #include <signal.h>
+#include <libavutil/time.h>
 
 #if LIBAVCODEC_VERSION_MAJOR > 58
 #include <libavcodec/avcodec.h>
@@ -37,6 +38,9 @@ typedef struct {
   iptv_mux_t *mux;
   int running;
   int pause;
+  int64_t io_deadline;
+  int io_timed_out;
+  int http_input;
   pthread_t thread;
   tvh_mutex_t lock;
   th_pipe_t pipe;
@@ -86,7 +90,31 @@ iptv_libav_interrupt_callback(void *opaque)
 {
   iptv_libav_priv_t *la = opaque;
 
-  return atomic_get(&la->running) == 0;
+  if (!atomic_get(&la->running))
+    return 1;
+  if (la->io_deadline && av_gettime_relative() >= la->io_deadline) {
+    la->io_timed_out = 1;
+    return 1;
+  }
+  return 0;
+}
+
+/* The worker owns these fields. Only input operations are timed, not
+ * output backpressure or deliberate pauses. */
+static void
+iptv_libav_io_begin(iptv_libav_priv_t *la)
+{
+  la->io_timed_out = 0;
+  la->io_deadline = la->http_input ? av_gettime_relative() + 30000000LL : 0;
+}
+
+static int
+iptv_libav_io_end(iptv_libav_priv_t *la, int ret)
+{
+  la->io_deadline = 0;
+  if (ret < 0 && la->io_timed_out && atomic_get(&la->running))
+    return AVERROR(ETIMEDOUT);
+  return ret;
 }
 
 /*
@@ -125,13 +153,18 @@ iptv_libav_thread(void *aux)
   la->ictx->interrupt_callback.callback = iptv_libav_interrupt_callback;
   la->ictx->interrupt_callback.opaque = la;
 
+  iptv_libav_io_begin(la);
   ret = avformat_open_input(&la->ictx, la->url, NULL, &input_opts);
+  ret = iptv_libav_io_end(la, ret);
   av_dict_free(&input_opts);
   if (ret < 0) {
     tvherror(LS_IPTV, "libav: Could not open input: %s", av_err2str(ret));
     goto fail;
   }
-  if ((ret = avformat_find_stream_info(la->ictx, 0)) < 0) {
+  iptv_libav_io_begin(la);
+  ret = avformat_find_stream_info(la->ictx, 0);
+  ret = iptv_libav_io_end(la, ret);
+  if (ret < 0) {
     tvherror(LS_IPTV, "libav: Unable to find stream info: %s", av_err2str(ret));
     goto fail;
   }
@@ -176,7 +209,9 @@ iptv_libav_thread(void *aux)
   }
 
   while (atomic_get(&la->running)) {
+    iptv_libav_io_begin(la);
     ret = av_read_frame(la->ictx, &pkt);
+    ret = iptv_libav_io_end(la, ret);
     if (ret < 0) {
       if (ret != AVERROR_EOF)
         tvherror(LS_IPTV, "libav: unable to read frame: %s", av_err2str(ret));
@@ -242,9 +277,9 @@ iptv_libav_start
   if (strncmp(raw, "libav:", 6) == 0)
     raw += 6;
 
-  if ((!strncasecmp(raw, "http://", 7) ||
-       !strncasecmp(raw, "https://", 8)) &&
-      config.http_user_agent && config.http_user_agent[0]) {
+  la->http_input = !strncasecmp(raw, "http://", 7) ||
+                   !strncasecmp(raw, "https://", 8);
+  if (la->http_input && config.http_user_agent && config.http_user_agent[0]) {
     la->http_user_agent = strdup(config.http_user_agent);
     if (la->http_user_agent == NULL) {
       free(la);
