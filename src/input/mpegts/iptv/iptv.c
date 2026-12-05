@@ -403,6 +403,7 @@ iptv_input_start_mux ( mpegts_input_t *mi, mpegts_mux_instance_t *mmi, int weigh
   s = im->mm_iptv_url_raw;
   im->mm_iptv_url_raw = raw ? strdup(raw) : NULL;
   if (im->mm_iptv_url_raw) {
+    im->im_terminal_queued = 0;
     im->mm_active = mmi; // Note: must set here else mux_started call
                          // will not realise we're ready to accept pid open calls
     ret = ih->start((iptv_input_t *)mi, im, im->mm_iptv_url_raw, &url);
@@ -522,7 +523,7 @@ iptv_input_unpause ( void *aux )
   int pause;
   tvh_mutex_lock(&iptv_lock);
   pause = 0;
-  if (im->mm_active) {
+  if (im->mm_active && !im->im_terminal_queued) {
     mi = (iptv_input_t *)im->mm_active->mmi_input;
     if (iptv_input_pause_check(im)) {
       tvhtrace(LS_IPTV_PCR, "paused (in unpause)");
@@ -568,19 +569,17 @@ iptv_input_thread ( void *aux )
 
     tvh_mutex_lock(&iptv_lock);
 
-    /* Only when active */
-    if (im->mm_active) {
+    /* Only when active and not already terminal */
+    if (im->mm_active && !im->im_terminal_queued) {
       mi = (iptv_input_t *)im->mm_active->mmi_input;
       /* Get data */
       if ((n = im->im_handler->read(mi, im)) < 0) {
         tvherror(LS_IPTV, "read() error %s", strerror(errno));
-        iptv_input_pause_handler(mi, im, 1);
-        mpegts_input_terminal(im->mm_active, &im->mm_iptv_buffer,
-                              SM_CODE_NO_INPUT);
+        iptv_input_terminal(mi, im, SM_CODE_NO_INPUT);
         tvh_mutex_unlock(&iptv_lock);
         continue;
       }
-      r = iptv_input_recv_packets(im, n);
+      r = im->im_terminal_queued ? 0 : iptv_input_recv_packets(im, n);
       if (r == 1)
         im->im_handler->pause(mi, im, 1);
     }
@@ -606,6 +605,22 @@ iptv_input_pause_handler ( iptv_input_t *mi, iptv_mux_t *im, int pause )
     tvhpoll_rem1(tpool->poll, im->mm_iptv_fd);
   else
     tvhpoll_add1(tpool->poll, im->mm_iptv_fd, TVHPOLL_IN, im);
+}
+
+/* Called with iptv_lock held. Disable polling until normal mux teardown.
+ * Do not close descriptors or stop the shared worker here. */
+void
+iptv_input_terminal ( iptv_input_t *mi, iptv_mux_t *im, int reason )
+{
+  iptv_thread_pool_t *pool = mi->mi_tpool;
+  if (!im->mm_active || im->im_terminal_queued)
+    return;
+  im->im_terminal_queued = 1;
+  if (im->mm_iptv_fd > 0)
+    tvhpoll_rem1(pool->poll, im->mm_iptv_fd);
+  if (im->im_rtcp_info.connection_fd > 0)
+    tvhpoll_rem1(pool->poll, im->im_rtcp_info.connection_fd);
+  mpegts_input_terminal(im->mm_active, &im->mm_iptv_buffer, reason);
 }
 
 void
