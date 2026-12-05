@@ -922,7 +922,7 @@ scanfile_init ( const char *muxconf_path, int lock )
 #elif defined(PLATFORM_FREEBSD)
     path = "/usr/local/share/dtv-scan-tables";
 #else
-    path = "/usr/share/dvb";
+    path = "/storage/.kodi/addons/service.tvheadend43/dvb-scan";
 #endif
 
   if (!initialized) {
