@@ -102,9 +102,17 @@ tvh_thread_create
   int r;
   struct thread_state *ts = calloc(1, sizeof(struct thread_state));
   pthread_attr_t _attr;
+  if (ts == NULL)
+    return ENOMEM;
   if (attr == NULL) {
-    pthread_attr_init(&_attr);
-    pthread_attr_setstacksize(&_attr, 2*1024*1024);
+    r = pthread_attr_init(&_attr);
+    if (r)
+      goto fail;
+    r = pthread_attr_setstacksize(&_attr, 2*1024*1024);
+    if (r) {
+      pthread_attr_destroy(&_attr);
+      goto fail;
+    }
     attr = &_attr;
   }
   strlcpy(ts->name, "tvh:", 5);
@@ -112,6 +120,12 @@ tvh_thread_create
   ts->run  = start_routine;
   ts->arg  = arg;
   r = pthread_create(thread, attr, thread_wrapper, ts);
+  if (attr == &_attr)
+    pthread_attr_destroy(&_attr);
+  if (!r)
+    return 0;
+fail:
+  free(ts);
   return r;
 }
 
