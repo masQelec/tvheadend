@@ -178,6 +178,7 @@ void channel_event_updated(epg_broadcast_t *e);
 
 int channel_tag_map(channel_tag_t *ct, channel_t *ch, void *origin);
 void channel_tag_unmap(channel_t *ch, void *origin);
+int channel_tag_unmap_exact(channel_tag_t *ct, channel_t *ch);
 
 int channel_tag_access(channel_tag_t *ct, struct access *a, int disabled);
 

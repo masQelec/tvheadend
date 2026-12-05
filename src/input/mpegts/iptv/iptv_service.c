@@ -111,19 +111,34 @@ iptv_service_channel_tags ( service_t *s )
 {
   iptv_service_t   *is = (iptv_service_t *)s;
   iptv_mux_t       *im = (iptv_mux_t *)is->s_dvb_mux;
-  char             *p = im->mm_iptv_tags, *x;
+  char             *copy, *p, *x;
   htsmsg_t         *r = NULL;
-  if (p) {
-    r = htsmsg_create_list();
-    while (*p) {
-      while (*p && *p <= ' ') p++;
-      x = p;
-      while (*p && *p >= ' ') p++;
-      if (*p) { *p = '\0'; p++; }
-      if (*x)
-        htsmsg_add_str(r, NULL, x);
-    }
+
+  if (!im->mm_iptv_tags)
+    return NULL;
+
+  /* G3AW-R1: tokenize a private copy, never mutate mux metadata. */
+  copy = strdup(im->mm_iptv_tags);
+  if (!copy)
+    return NULL;
+
+  r = htsmsg_create_list();
+  if (!r) {
+    free(copy);
+    return NULL;
   }
+
+  p = copy;
+  while (*p) {
+    while (*p && (unsigned char)*p <= ' ') p++;
+    x = p;
+    while (*p && (unsigned char)*p >= ' ') p++;
+    if (*p) { *p = '\0'; p++; }
+    if (*x)
+      htsmsg_add_str(r, NULL, x);
+  }
+
+  free(copy);
   return r;
 }
 

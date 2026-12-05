@@ -168,6 +168,12 @@ struct iptv_mux
   char                 *mm_iptv_env;
   char                 *mm_iptv_hdr;
   char                 *mm_iptv_tags;
+  /*
+   * G3AW-R2C: persisted ownership ledger for IPTV-managed
+   * channel/tag associations. No entries are adopted from
+   * pre-existing mappings.
+   */
+  char                 *mm_iptv_managed_tag_links;
   uint32_t              mm_iptv_satip_dvbt_freq;
   uint32_t              mm_iptv_satip_dvbc_freq;
   uint32_t              mm_iptv_satip_dvbs_freq;
