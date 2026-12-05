@@ -41,6 +41,8 @@ typedef struct {
   int64_t io_deadline;
   int io_timed_out;
   int http_input;
+  int terminal_pending; /* protected by lock */
+  int terminal_error;
   pthread_t thread;
   tvh_mutex_t lock;
   th_pipe_t pipe;
@@ -259,6 +261,19 @@ fail:
     tvhinfo(LS_IPTV, "libav: input worker reached EOF");
   else if (ret < 0)
     tvherror(LS_IPTV, "libav: input worker ended: %s", av_err2str(ret));
+  /* Wake the input consumer without returning a negative read result:
+   * the shared IPTV poll thread currently exits on such a result. */
+  tvh_mutex_lock(&la->lock);
+  if (atomic_get(&la->running)) {
+    la->terminal_error = ret < 0 ? ret : AVERROR(EIO);
+    la->terminal_pending = 1;
+    /* A full nonblocking pipe is already readable. */
+    ssize_t written;
+    do {
+      written = write(la->pipe.wr, "", 1);
+    } while (written < 0 && errno == EINTR);
+  }
+  tvh_mutex_unlock(&la->lock);
   return NULL;
 }
 
@@ -363,6 +378,13 @@ iptv_libav_read ( iptv_input_t *mi, iptv_mux_t *im )
   sbuf_append_from_sbuf(&im->mm_iptv_buffer, &la->sbuf);
   sbuf_reset(&la->sbuf, WRITE_BUFFER_SIZE * 2);
   if (read(la->pipe.rd, buf, sizeof(buf))) {};
+  if (la->terminal_pending) {
+    /* This is an observation, not a stop/restart request. The core will
+     * continue processing any buffered transport data normally. */
+    tvhinfo(LS_IPTV, "libav: terminal input event received: %s",
+            av_err2str(la->terminal_error));
+    la->terminal_pending = 0;
+  }
   tvh_mutex_unlock(&la->lock);
   return ret;
 }
