@@ -130,7 +130,11 @@ subscription_unlink_service0(th_subscription_t *s, int reason, int resched)
   service_t *t = s->ths_service;
 
   /* Ignore - not actually linked */
-  if (!s->ths_current_instance) goto stop;
+  if (!s->ths_current_instance) {
+    if (atomic_get(&s->ths_terminal))
+      return 1;
+    goto stop;
+  }
   s->ths_current_instance = NULL;
 
   tvh_mutex_lock(&t->s_stream_mutex);
@@ -182,7 +186,7 @@ subscription_terminal_service(service_t *t, int reason)
   lock_assert(&global_lock);
   for (s = LIST_FIRST(&t->s_subscriptions); s; s = next) {
     next = LIST_NEXT(s, ths_service_link);
-    s->ths_terminal = 1;
+    atomic_set(&s->ths_terminal, 1);
     mtimer_disarm(&s->ths_ca_check_timer);
     subscription_unlink_service0(s, reason, 0);
   }
