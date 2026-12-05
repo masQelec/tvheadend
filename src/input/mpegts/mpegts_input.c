@@ -1005,6 +1005,7 @@ mpegts_input_stopping_mux
 
   tvh_mutex_lock(&mi->mi_output_lock);
   tvh_mutex_lock(&mi->mi_input_lock);
+  mmi->mmi_mux->mm_terminal_generation++;
   mmi->mmi_mux->mm_active = NULL;
   tvh_mutex_unlock(&mi->mi_input_lock);
   tvh_mutex_unlock(&mi->mi_output_lock);
@@ -1178,7 +1179,7 @@ mpegts_input_queue_packets
 
   tvh_mutex_lock(&mi->mi_input_lock);
   if (mmi->mmi_mux->mm_active == mmi) {
-    if (mi->mi_input_queue_size < 50*1024*1024) {
+    if (mp->mp_terminal_reason || mi->mi_input_queue_size < 50*1024*1024) {
       mi->mi_input_queue_size += len;
       memoryinfo_alloc(&mpegts_input_queue_memoryinfo, sizeof(mpegts_packet_t) + len);
       mpegts_mux_grab(mp->mp_mux);
@@ -1196,6 +1197,36 @@ mpegts_input_queue_packets
     free(mp);
   }
   tvh_mutex_unlock(&mi->mi_input_lock);
+}
+
+/* Called by the input handler after its producer has stopped. Queue a
+ * terminal marker behind the remaining complete TS packets. */
+void
+mpegts_input_terminal ( mpegts_mux_instance_t *mmi, sbuf_t *sb, int reason )
+{
+  mpegts_mux_t *mm = mmi->mmi_mux;
+  mpegts_packet_t *mp;
+  int len = ts_sync_count(sb->sb_data, sb->sb_ptr);
+
+  if (len > 0) {
+    mp = calloc(1, sizeof(*mp) + len);
+    if (mp) {
+      mp->mp_mux = mm;
+      mp->mp_len = len;
+      memcpy(mp->mp_data, sb->sb_data, len);
+      mpegts_input_queue_packets(mmi, mp);
+    }
+  }
+  sb->sb_ptr = 0;
+  mp = calloc(1, sizeof(*mp));
+  if (!mp) {
+    tvherror(LS_MPEGTS, "unable to allocate terminal input marker");
+    return;
+  }
+  mp->mp_mux = mm;
+  mp->mp_terminal_reason = reason;
+  mp->mp_terminal_generation = mm->mm_terminal_generation;
+  mpegts_input_queue_packets(mmi, mp);
 }
 
 void
@@ -1269,6 +1300,8 @@ retry:
     mp = malloc(sizeof(mpegts_packet_t) + len2);
     mp->mp_mux        = mmi->mmi_mux;
     mp->mp_len        = len2;
+    mp->mp_terminal_reason = 0;
+    mp->mp_terminal_generation = 0;
     mp->mp_cc_restart = (flags & MPEGTS_DATA_CC_RESTART) ? 1 : 0;
 
     memcpy(mp->mp_data, tsb, len2);
@@ -1730,6 +1763,32 @@ mpegts_input_thread ( void * p )
     TAILQ_REMOVE(&mi->mi_input_queue, mp, mp_link);
     tvh_mutex_unlock(&mi->mi_input_lock);
       
+    /* Terminal markers are ordered with the data, but handled without
+     * the input/output locks: stopping a service takes those locks. */
+    if (mp->mp_terminal_reason) {
+      tvh_mutex_lock(&global_lock);
+      if (mp->mp_mux && mp->mp_mux->mm_active &&
+          mp->mp_mux->mm_active->mmi_input == mi &&
+          mp->mp_mux->mm_terminal_generation == mp->mp_terminal_generation) {
+        service_t *svc, *next;
+        mpegts_mux_t *mm = mp->mp_mux;
+        /* Mark each subscription terminal before the normal unlink path.
+         * The owner retains its reference until it calls unsubscribe. */
+        for (svc = LIST_FIRST(&mm->mm_transports); svc; svc = next) {
+          next = LIST_NEXT(svc, s_active_link);
+          subscription_terminal_service(svc, mp->mp_terminal_reason);
+        }
+        if (mm->mm_active)
+          mm->mm_stop(mm, 1, mp->mp_terminal_reason);
+      }
+      tvh_mutex_unlock(&global_lock);
+      if (mp->mp_mux)
+        mpegts_mux_release(mp->mp_mux);
+      free(mp);
+      tvh_mutex_lock(&mi->mi_input_lock);
+      continue;
+    }
+
     /* Process */
     tvh_mutex_lock(&mi->mi_output_lock);
     mpegts_input_table_waiting(mi, mp->mp_mux);
