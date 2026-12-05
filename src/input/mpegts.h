@@ -129,6 +129,8 @@ struct mpegts_packet
   TAILQ_ENTRY(mpegts_packet)  mp_link;
   size_t                      mp_len;
   mpegts_mux_t               *mp_mux;
+  uint64_t                    mp_terminal_generation;
+  int                         mp_terminal_reason;
   uint8_t                     mp_cc_restart;
   uint8_t                     mp_data[0];
 };
@@ -496,6 +498,7 @@ struct mpegts_mux
    */
 
   uint64_t                    mm_input_pos;
+  uint64_t                    mm_terminal_generation;
   RB_HEAD(, mpegts_pid)       mm_pids;
   LIST_HEAD(, mpegts_pid_sub) mm_all_subs;
   int                         mm_last_pid;
@@ -1016,6 +1019,7 @@ int mpegts_input_warm_mux ( mpegts_input_t *mi, mpegts_mux_instance_t *mmi );
 void mpegts_input_save ( mpegts_input_t *mi, htsmsg_t *c );
 
 void mpegts_input_flush_mux ( mpegts_input_t *mi, mpegts_mux_t *mm );
+void mpegts_input_terminal ( mpegts_mux_instance_t *mmi, sbuf_t *sb, int reason );
 
 mpegts_pid_t * mpegts_input_open_pid
   ( mpegts_input_t *mi, mpegts_mux_t *mm, int pid, int type, int weight,
