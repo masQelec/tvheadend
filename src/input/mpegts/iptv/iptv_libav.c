@@ -42,6 +42,10 @@ typedef struct {
   int64_t io_deadline;
   int io_timed_out; /* sticky until the session ends */
   int http_input;
+  int64_t timeline_end_us; /* worker-owned, AV_NOPTS_VALUE until media */
+  uint8_t ts_cc[8192]; /* last emitted payload CC + 1, zero means unseen */
+  uint8_t ts_partial[188];
+  unsigned ts_partial_len;
   int terminal_pending; /* protected by lock */
   int terminal_error;
   int recovery_boundary; /* protected by lock; worker waits for acknowledgement */
@@ -55,6 +59,39 @@ typedef struct {
 } iptv_libav_priv_t;
 
 static void iptv_libav_wake(iptv_libav_priv_t *la);
+
+/* The MPEG-TS muxer is recreated on reconnect. Keep wire continuity
+ * counters across those generations, without changing payload bytes. */
+static void
+iptv_libav_ts_append(iptv_libav_priv_t *la, const uint8_t *buf, int size)
+{
+  unsigned n, pid, afc, cc;
+  uint8_t *p = la->ts_partial;
+
+  while (size > 0) {
+    n = MIN((unsigned)size, 188 - la->ts_partial_len);
+    memcpy(p + la->ts_partial_len, buf, n);
+    la->ts_partial_len += n;
+    buf += n;
+    size -= n;
+    if (la->ts_partial_len != 188)
+      continue;
+    if (p[0] == 0x47) {
+      pid = ((p[1] & 0x1f) << 8) | p[2];
+      afc = (p[3] >> 4) & 3;
+      if (pid != 8191 && afc != 0) {
+        cc = p[3] & 15;
+        if (la->ts_cc[pid])
+          cc = (la->ts_cc[pid] - 1 + !!(afc & 1)) & 15;
+        p[3] = (p[3] & 0xf0) | cc;
+        if (afc & 1)
+          la->ts_cc[pid] = cc + 1;
+      }
+    }
+    sbuf_append(&la->sbuf, p, 188);
+    la->ts_partial_len = 0;
+  }
+}
 
 /*
  *
@@ -73,14 +110,14 @@ iptv_libav_write_packet(void *opaque, uint8_t *buf, int buf_size)
 
   if (buf_size <= 0)
     return 0;
-  if (buf_size > LIBAV_QUEUE_LIMIT)
+  if (buf_size > LIBAV_QUEUE_LIMIT - 188)
     return AVERROR(EINVAL);
 
   tvh_mutex_lock(&la->lock);
   while (atomic_get(&la->running) &&
          (atomic_get(&la->pause) ||
-          la->sbuf.sb_ptr > LIBAV_QUEUE_LIMIT - buf_size)) {
-    if (!waited && la->sbuf.sb_ptr > LIBAV_QUEUE_LIMIT - buf_size) {
+          la->sbuf.sb_ptr > LIBAV_QUEUE_LIMIT - buf_size - 188)) {
+    if (!waited && la->sbuf.sb_ptr > LIBAV_QUEUE_LIMIT - buf_size - 188) {
       tvhdebug(LS_IPTV, "libav: output queue full, waiting for consumer");
       waited = 1;
     }
@@ -94,7 +131,7 @@ iptv_libav_write_packet(void *opaque, uint8_t *buf, int buf_size)
     tvh_mutex_unlock(&la->lock);
     return AVERROR_EXIT;
   }
-  sbuf_append(&la->sbuf, buf, buf_size);
+  iptv_libav_ts_append(la, buf, buf_size);
   iptv_libav_wake(la);
   tvh_mutex_unlock(&la->lock);
   return buf_size;
@@ -153,6 +190,11 @@ iptv_libav_session(iptv_libav_priv_t *la, int *stable, int *input_error)
   int ret = AVERROR(ENOMEM), i;
   int trailer_ret;
   int64_t first_packet = 0;
+  int64_t offset_us = 0, timestamp_us, end_us, duration_us;
+  int64_t previous_end = la->timeline_end_us;
+  int offset_set = previous_end == AV_NOPTS_VALUE;
+  int recovering = !offset_set;
+  int video_index = -1, waiting_keyframe = 0;
 
   *stable = 0;
   *input_error = 0;
@@ -215,6 +257,8 @@ iptv_libav_session(iptv_libav_priv_t *la, int *stable, int *input_error)
 
   for (i = 0; i < la->ictx->nb_streams; i++) {
     in_stream = la->ictx->streams[i];
+    if (video_index < 0 && in_stream->codecpar->codec_type == AVMEDIA_TYPE_VIDEO)
+      video_index = i;
     codec = avcodec_find_encoder(in_stream->codecpar->codec_id);
     out_stream = avformat_new_stream(la->octx, codec);
     if (out_stream == NULL) {
@@ -230,12 +274,16 @@ iptv_libav_session(iptv_libav_priv_t *la, int *stable, int *input_error)
     out_stream->codecpar->codec_tag = 0;
   }
 
+  /* Disable per-generation timestamp shifting: the worker applies a
+   * common audio/video offset on recovery. Keep MPEG-TS muxer delay. */
+  la->octx->avoid_negative_ts = AVFMT_AVOID_NEG_TS_DISABLED;
   ret = avformat_write_header(la->octx, NULL);
   if (ret < 0) {
     tvherror(LS_IPTV, "libav: Unable to write header");
     goto fail;
   }
 
+  waiting_keyframe = recovering && video_index >= 0;
   while (atomic_get(&la->running)) {
     iptv_libav_io_begin(la);
     ret = av_read_frame(la->ictx, &pkt);
@@ -259,16 +307,51 @@ iptv_libav_session(iptv_libav_priv_t *la, int *stable, int *input_error)
       goto unref;
     in_stream  = la->ictx->streams[pkt.stream_index];
     out_stream = la->octx->streams[pkt.stream_index];
+    /* A damaged final PES or a non-keyframe at the new session start
+     * must not contaminate the recovered decoder state. */
+    if (pkt.flags & AV_PKT_FLAG_CORRUPT)
+      goto unref;
+    if (waiting_keyframe) {
+      if (pkt.stream_index != video_index || !(pkt.flags & AV_PKT_FLAG_KEY))
+        goto unref;
+      waiting_keyframe = 0;
+    }
+    timestamp_us = pkt.dts != AV_NOPTS_VALUE ?
+      av_rescale_q(pkt.dts, in_stream->time_base, AV_TIME_BASE_Q) :
+      pkt.pts != AV_NOPTS_VALUE ?
+      av_rescale_q(pkt.pts, in_stream->time_base, AV_TIME_BASE_Q) : AV_NOPTS_VALUE;
+    if (!offset_set) {
+      if (timestamp_us == AV_NOPTS_VALUE)
+        goto unref;
+      /* One common offset preserves the relative audio/video timing.
+       * Leave a small margin for interleaving around the first video DTS. */
+      offset_us = previous_end + 250000 - timestamp_us;
+      offset_set = 1;
+      tvhinfo(LS_IPTV, "libav: recovery timestamp offset %"PRId64" us", offset_us);
+    }
+    duration_us = av_rescale_q(pkt.duration, in_stream->time_base, AV_TIME_BASE_Q);
+    end_us = timestamp_us == AV_NOPTS_VALUE ? AV_NOPTS_VALUE :
+      timestamp_us + offset_us + MAX(duration_us, 0);
     /* copy packet */
     pkt.pts = av_rescale_q_rnd(pkt.pts, in_stream->time_base, out_stream->time_base, AV_ROUND_NEAR_INF|AV_ROUND_PASS_MINMAX);
     pkt.dts = av_rescale_q_rnd(pkt.dts, in_stream->time_base, out_stream->time_base, AV_ROUND_NEAR_INF|AV_ROUND_PASS_MINMAX);
     pkt.duration = av_rescale_q(pkt.duration, in_stream->time_base, out_stream->time_base);
+    if (offset_us) {
+      int64_t shift = av_rescale_q(offset_us, AV_TIME_BASE_Q, out_stream->time_base);
+      if (pkt.pts != AV_NOPTS_VALUE)
+        pkt.pts += shift;
+      if (pkt.dts != AV_NOPTS_VALUE)
+        pkt.dts += shift;
+    }
     pkt.pos = -1;
     ret = av_interleaved_write_frame(la->octx, &pkt);
     if (ret < 0) {
       tvherror(LS_IPTV, "libav: Error muxing packet: %s", av_err2str(ret));
       break;
     }
+    if (end_us != AV_NOPTS_VALUE &&
+        (la->timeline_end_us == AV_NOPTS_VALUE || end_us > la->timeline_end_us))
+      la->timeline_end_us = end_us;
     if (!first_packet)
       first_packet = av_gettime_relative();
     else if (av_gettime_relative() - first_packet >= 60000000LL)
@@ -291,6 +374,8 @@ fail:
   avformat_close_input(&la->ictx);
   avformat_free_context(la->octx);
   la->octx = NULL;
+  /* Never join a partial TS packet to the next muxer generation. */
+  la->ts_partial_len = 0;
   return ret;
 }
 
@@ -404,6 +489,7 @@ iptv_libav_start
 
   if (tvh_mutex_init(&la->lock, NULL))
     goto fail;
+  la->timeline_end_us = AV_NOPTS_VALUE;
   la->url = raw;
   la->mux = im;
   if (tvh_pipe(O_NONBLOCK, &la->pipe))
