@@ -610,11 +610,15 @@ iptv_libav_read ( iptv_input_t *mi, iptv_mux_t *im )
     tvhinfo(LS_IPTV, "libav: recovery data received");
   }
   if (la->terminal_pending) {
-    /* This is an observation, not a stop/restart request. The core will
-     * continue processing any buffered transport data normally. */
+    int reason = (la->terminal_error == AVERROR_HTTP_UNAUTHORIZED ||
+                  la->terminal_error == AVERROR_HTTP_FORBIDDEN) ?
+                 SM_CODE_NO_ACCESS : SM_CODE_NO_INPUT;
     tvhinfo(LS_IPTV, "libav: terminal input event received: %s",
             av_err2str(la->terminal_error));
+    /* Never report success to a scheduled DVR on premature EOF. */
+    mpegts_input_terminal(im->mm_active, &im->mm_iptv_buffer, reason);
     la->terminal_pending = 0;
+    ret = 0;
   }
   tvh_mutex_unlock(&la->lock);
   return ret;
