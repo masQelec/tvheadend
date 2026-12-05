@@ -137,9 +137,11 @@ subscription_unlink_service0(th_subscription_t *s, int reason, int resched)
 
   streaming_target_disconnect(&t->s_streaming_pad, &s->ths_input);
 
-  if(!resched && t->s_running) {
+  if(!resched && (t->s_running || s->ths_terminal)) {
     // Send a STOP message to the subscription client
-    sm = streaming_msg_create_code(SMT_STOP, reason);
+    sm = streaming_msg_create_code(s->ths_terminal &&
+                                   subgetstate(s) != SUBSCRIPTION_GOT_SERVICE ?
+                                   SMT_NOSTART : SMT_STOP, reason);
     streaming_target_deliver(s->ths_output, sm);
     t->s_running = 0;
   }
@@ -169,6 +171,21 @@ void
 subscription_unlink_service(th_subscription_t *s, int reason)
 {
   subscription_unlink_service0(s, reason, 0);
+}
+
+/* Called with global_lock held after ordered input termination.
+ * Do not destroy externally owned subscriptions here. */
+void
+subscription_terminal_service(service_t *t, int reason)
+{
+  th_subscription_t *s, *next;
+  lock_assert(&global_lock);
+  for (s = LIST_FIRST(&t->s_subscriptions); s; s = next) {
+    next = LIST_NEXT(s, ths_service_link);
+    s->ths_terminal = 1;
+    mtimer_disarm(&s->ths_ca_check_timer);
+    subscription_unlink_service0(s, reason, 0);
+  }
 }
 
 /* **************************************************************************
@@ -362,6 +379,7 @@ subscription_reschedule(void)
   lock_assert(&global_lock);
 
   LIST_FOREACH(s, &subscriptions, ths_global_link) {
+    if (s->ths_terminal) continue;
     if (!s->ths_service && !s->ths_channel) continue;
     if (s->ths_flags & SUBSCRIPTION_ONESHOT) continue;
 
