@@ -565,3 +565,36 @@ done:
   errno = saved;
   return rc;
 }
+
+/* G3BD-P15: a separate entry point for manual deletion of existing files.
+ * Retain existing verification and reject stale mounts before and after
+ * opening the candidate. Inode checked unlink via pinned directory FDs.
+ * The check+unlink pair is not an atomic kernel operation. */
+int
+dvr_usb_secure_delete_verified_at(int rootfd, const char *relative,
+                                  const char *expected_token,
+                                  const char *mountpoint)
+{
+  int fd = -1, rc = -1, saved;
+  char actual_token[33];
+  if (!mountpoint || !expected_token ||
+      !dvr_usb_secure_root_is_current(rootfd, mountpoint)) {
+    errno = ESTALE;
+    return -1;
+  }
+  if (dvr_usb_secure_recording_verify_at(rootfd, relative, expected_token,
+                                         &fd))
+    return -1;
+  if (!dvr_usb_secure_root_is_current(rootfd, mountpoint) ||
+      dvr_usb_secure_volume_token_read(rootfd, actual_token) ||
+      strcmp(actual_token, expected_token)) {
+    errno = ESTALE;
+    goto out;
+  }
+  rc = dvr_usb_secure_rollback_at(rootfd, relative, fd);
+out:
+  saved = errno;
+  if (fd >= 0) close(fd);
+  errno = saved;
+  return rc;
+}

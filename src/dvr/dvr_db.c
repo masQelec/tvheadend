@@ -32,6 +32,11 @@
 #include "compat.h"
 #include "string_list.h"
 #include "epggrab.h" //Needed to get the epggrab_conf.epgdb_processparentallabels flag.
+#include "dvr_usb_storage.h"
+#include "dvr_usb_secure_open.h"
+#include <errno.h>
+#include <limits.h>
+#include <unistd.h>
 
 struct dvr_entry_list dvrentries;
 static int dvr_in_init;
@@ -67,6 +72,70 @@ g3bd_dvr_usb_delete_protected(const dvr_entry_t *de)
       return 1;
     /* Also block records whose marker was omitted or corrupted. */
     if (filename && !strncmp(filename, "/var/media/", 11))
+      return 1;
+  }
+  return 0;
+}
+
+/* G3BD-P15: manual deletion only. No automatic USB retention changes. */
+static int
+g3bd_dvr_usb_delete_file(const char *filename, const char *token)
+{
+  static const char prefix[] = "/var/media/";
+  char mountpoint[PATH_MAX];
+  const char *slash, *relative;
+  unsigned long mount_id = 0;
+  size_t rootlen;
+  int rootfd = -1, rc = -1, saved;
+
+  if (!filename || strncmp(filename, prefix, sizeof(prefix) - 1) ||
+      !token || strlen(token) != 32) {
+    errno = EINVAL;
+    return -1;
+  }
+  slash = strchr(filename + sizeof(prefix) - 1, '/');
+  if (!slash || !slash[1]) { errno = EINVAL; return -1; }
+  rootlen = (size_t)(slash - filename);
+  if (rootlen >= sizeof(mountpoint)) { errno = ENAMETOOLONG; return -1; }
+  memcpy(mountpoint, filename, rootlen);
+  mountpoint[rootlen] = '\0';
+  relative = slash + 1;
+
+  if (dvr_usb_storage_check_mount_identity(mountpoint, &mount_id) != 1 ||
+      !mount_id) { errno = ENODEV; return -1; }
+  rootfd = dvr_usb_secure_open_root(mountpoint);
+  if (rootfd < 0) return -1;
+  if (!dvr_usb_secure_root_matches_id(rootfd, mount_id) ||
+      !dvr_usb_secure_root_is_current(rootfd, mountpoint)) {
+    errno = ESTALE;
+    goto out;
+  }
+  rc = dvr_usb_secure_delete_verified_at(rootfd, relative, token,
+                                          mountpoint);
+out:
+  saved = errno;
+  close(rootfd);
+  errno = saved;
+  return rc;
+}
+
+/* Once a USB filename is removed, its retained token is no longer
+ * evidence that an on-disk recording still exists. A persistent destroy
+ * must nevertheless be blocked for any remaining USB filename. */
+static int
+g3bd_dvr_usb_has_pending_files(const dvr_entry_t *de)
+{
+  htsmsg_field_t *field;
+  htsmsg_t *file;
+  const char *filename, *token;
+  if (!de || !de->de_files) return 0;
+  HTSMSG_FOREACH(field, de->de_files) {
+    file = htsmsg_field_get_map(field);
+    if (!file) continue;
+    filename = htsmsg_get_str(file, "filename");
+    token = htsmsg_get_str(file, "g3bd_usb_volume_id");
+    if (filename && filename[0] &&
+        ((token && token[0]) || !strncmp(filename, "/var/media/", 11)))
       return 1;
   }
   return 0;
@@ -2253,7 +2322,7 @@ dvr_entry_destroy(dvr_entry_t *de, int delconf)
    * Never block it: dvr_entry_done() iterates until the list is empty.
    * Persistent USB records remain on disk when delconf is zero.
    */
-  if (delconf && g3bd_dvr_usb_delete_protected(de)) {
+  if (delconf && g3bd_dvr_usb_has_pending_files(de)) {
     tvhwarn(LS_DVR, "G3BD P140: refusing persistent USB DVR deletion");
     return;
   }
@@ -5391,11 +5460,6 @@ dvr_get_files_details(dvr_entry_t *de, time_t *files_start, time_t *files_stop, 
 int
 dvr_entry_delete(dvr_entry_t *de)
 {
-  /* No path-based unlink of experimental USB files. */
-  if (g3bd_dvr_usb_delete_protected(de)) {
-    tvhwarn(LS_DVR, "G3BD P136: USB deletion blocked until volume-verified API exists");
-    return -1;
-  }
   dvr_config_t *cfg = de->de_config;
   htsmsg_t *m;
   htsmsg_field_t *f;
@@ -5435,8 +5499,24 @@ dvr_entry_delete(dvr_entry_t *de)
       if (m == NULL) continue;
       filename = htsmsg_get_str(m, "filename");
       if (filename == NULL) continue;
-      r = deferred_unlink(filename, rdir);
-      if (r && r != -ENOENT) {
+      {
+        const char *usb_token = htsmsg_get_str(m, "g3bd_usb_volume_id");
+        if ((usb_token && usb_token[0]) ||
+            !strncmp(filename, "/var/media/", 11)) {
+          /* USB: absence, token mismatch, or a missing file is a
+           * failure. Never interpret ENOENT as successful deletion. */
+          if (g3bd_dvr_usb_delete_file(filename, usb_token)) {
+            r = -(errno ? errno : EIO);
+          } else {
+            r = 0;
+          }
+        } else {
+          r = deferred_unlink(filename, rdir);
+        }
+      }
+      if (r && (r != -ENOENT ||
+                !strncmp(filename, "/var/media/", 11) ||
+                htsmsg_get_str(m, "g3bd_usb_volume_id"))) {
         /* G3BD-P142: retain the filename on error (including a
          * disconnected device) so that a future retry is possible. */
         tvhwarn(LS_DVR, "Unable to remove file '%s' from disk -- %s",
@@ -5598,10 +5678,6 @@ dvr_entry_cancel_delete_remove(dvr_entry_t *de, int rerecord, int _delete)
   dvr_autorec_entry_t *dae = de->de_autorec;
   int save;
 
-  if (g3bd_dvr_usb_delete_protected(de)) {
-    tvhwarn(LS_DVR, "G3BD P136: user requested USB deletion is not yet supported");
-    return;
-  }
 
   switch(de->de_sched_state) {
   case DVR_RECORDING:

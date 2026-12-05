@@ -25,6 +25,13 @@ int dvr_usb_secure_root_is_current(int rootfd, const char *mountpoint);
  * root FD. Does not follow symlinks or traverse into another filesystem. */
 int dvr_usb_secure_rollback_at(int rootfd, const char *relative, int created_fd);
 
+/* Delete an existing recording only on its verified currently mounted USB.
+ * This is inode-checked but cannot make stat+unlink atomic against hostile
+ * concurrent renames. Returns -1 and preserves metadata on any failure. */
+int dvr_usb_secure_delete_verified_at(int rootfd, const char *relative,
+                                      const char *expected_token,
+                                      const char *mountpoint);
+
 /* Persistent removable-volume token (32 lowercase hex digits). */
 int dvr_usb_secure_volume_token(int rootfd, char token[33]);
 
