@@ -616,7 +616,7 @@ iptv_libav_read ( iptv_input_t *mi, iptv_mux_t *im )
     tvhinfo(LS_IPTV, "libav: terminal input event received: %s",
             av_err2str(la->terminal_error));
     /* Never report success to a scheduled DVR on premature EOF. */
-    mpegts_input_terminal(im->mm_active, &im->mm_iptv_buffer, reason);
+    iptv_input_terminal(mi, im, reason);
     la->terminal_pending = 0;
     ret = 0;
   }
