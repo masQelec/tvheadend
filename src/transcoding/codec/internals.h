@@ -256,7 +256,7 @@ void
 tvh_codecs_forget(void);
 
 /* ffmpeg constants */
-#if LIBAVCODEC_VERSION_MAJOR > 59
+#if LIBAVCODEC_VERSION_MAJOR > 60
 // **** AUDIO ****
 // aac
 #define FF_AV_PROFILE_AAC_MAIN                  AV_PROFILE_AAC_MAIN
