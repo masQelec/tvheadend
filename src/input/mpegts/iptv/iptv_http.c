@@ -150,10 +150,8 @@ iptv_http_get_url( http_priv_t *hp, htsmsg_t *m )
   if (sel && hp->hls_url == NULL) {
     inf = htsmsg_get_map(sel, "stream-inf");
     bandwidth = htsmsg_get_s64_or_default(inf, "BANDWIDTH", 0);
-    tvhdebug(LS_IPTV, "HLS - selected stream %s, %"PRId64"kb/s, %s",
-             htsmsg_get_str(inf, "RESOLUTION"),
-             bandwidth / 1024,
-             htsmsg_get_str(inf, "CODECS"));
+    tvhdebug(LS_IPTV, "HLS - selected stream, %"PRId64"kb/s",
+             bandwidth / 1024);
     s = htsmsg_get_str(sel, "m3u-url");
     if (s && s[0]) {
       free(hp->hls_url);
@@ -442,7 +440,7 @@ url:
     if (hp->hls_key) {
       s = htsmsg_get_str(hp->hls_key, "METHOD");
       if (s == NULL || strcmp(s, "AES-128")) {
-        tvherror(LS_IPTV, "unknown crypto method '%s'", s);
+        tvherror(LS_IPTV, "HLS: unsupported crypto method");
         goto end;
       }
       memset(&hp->hls_aes128.iv, 0, sizeof(hp->hls_aes128.iv));
@@ -450,7 +448,7 @@ url:
       if (s != NULL) {
         if (s[0] != '0' || (s[1] != 'x' && s[1] != 'X') ||
             strlen(s) != (AES_BLOCK_SIZE * 2) + 2) {
-          tvherror(LS_IPTV, "unknown IV type or length (%s)", s);
+          tvherror(LS_IPTV, "HLS: invalid IV type or length");
           goto end;
         }
         hex2bin(hp->hls_aes128.iv, sizeof(hp->hls_aes128.iv), s + 2);
