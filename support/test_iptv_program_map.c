@@ -113,6 +113,24 @@ int main(void)
     crc(audio_pmt, sizeof audio_pmt);
     assert(iptv_program_pmt(&m, audio_pmt, sizeof audio_pmt) == -1);
   }
+  /* Registered AC-3 (0x81) is distinct from unknown private streams. */
+  {
+    uint8_t registered_pmt[] = {
+      2,0xb0,29,0,1,0xc1,0,0,
+      0xe1,0,0xf0,0,
+      0x1b,0xe1,0,0xf0,0,
+      0x81,0xe1,1,0xf0,6,0x05,4,'A','C','-','3',
+      0,0,0,0
+    };
+    crc(registered_pmt, sizeof registered_pmt);
+    assert(!iptv_program_pmt(&m, registered_pmt, sizeof registered_pmt));
+    assert(m.stream_type[257] == 0x81 && m.private_audio[257] == 0x6a);
+    registered_pmt[27] = '4'; crc(registered_pmt, sizeof registered_pmt);
+    assert(!iptv_program_pmt(&m, registered_pmt, sizeof registered_pmt));
+    assert(!m.private_audio[257]);
+    registered_pmt[23] = 3; crc(registered_pmt, sizeof registered_pmt);
+    assert(iptv_program_pmt(&m, registered_pmt, sizeof registered_pmt) == -1);
+  }
   /* Multi-program input is intentionally unsupported. */
   assert(iptv_program_pat(&m, multi, sizeof multi) == -1);
   assert(!m.valid && !m.program);
