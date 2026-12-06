@@ -30,6 +30,7 @@
 #endif
 
 #define HLS_SI_TBL_ANALYZE (4*188)
+#define HLS_SEGMENT_BUFFER_LIMIT (32U * 1024U * 1024U)
 
 typedef struct http_priv {
   iptv_input_t  *mi;
@@ -54,6 +55,9 @@ typedef struct http_priv {
   uint8_t        unpause;
   sbuf_t         m3u_sbuf;
   sbuf_t         key_sbuf;
+  sbuf_t         segment_sbuf;
+  size_t         segment_expected;
+  int            segment_buffered;
   int            m3u_header;
   uint64_t       off;
   char          *host_url;
@@ -375,6 +379,14 @@ iptv_http_header ( http_client_t *hc )
   /* Generic or absent content types are common on IPTV servers.
    * The five-packet probe below still requires aligned TS before
    * allocating the recovery state. Known HLS never enters this path. */
+  hp->segment_buffered = hp->hls_segment_pending &&
+    hc->hc_data_complete != iptv_http_complete_key &&
+    (hc->hc_chunked || (hc->hc_csize && hc->hc_csize != (size_t)-1));
+  hp->segment_expected = hc->hc_chunked ? 0 : hc->hc_csize;
+  if (hp->segment_buffered && hp->segment_expected > HLS_SEGMENT_BUFFER_LIMIT) {
+    tvh_mutex_unlock(&iptv_lock);
+    return -EOVERFLOW;
+  }
   hp->ts_candidate = !hp->hls_seen &&
     (!s || !*s || !strcasecmp(s, "video/mp2t") ||
      !strcasecmp(s, "application/octet-stream") ||
@@ -429,6 +441,16 @@ iptv_http_data
   }
   sb = &im->mm_iptv_buffer;
   before = sb->sb_ptr;
+  if (hp->segment_buffered) {
+    if (len > HLS_SEGMENT_BUFFER_LIMIT - hp->segment_sbuf.sb_ptr) {
+      tvh_mutex_unlock(&iptv_lock);
+      return -EOVERFLOW;
+    }
+    sbuf_append(&hp->segment_sbuf, buf, len);
+    hp->last_media = mclk();
+    tvh_mutex_unlock(&iptv_lock);
+    return 0;
+  }
   if (hp->hls_encrypted) {
     off = sb->sb_ptr;
     if (hp->hls_aes128.tmp_len + len >= AES_BLOCK_SIZE) {
@@ -575,6 +597,48 @@ static char * merge_absolute_and_relative_urls(const char * absolute_url, const 
   return absolute_key_url;
 }
 
+/* A framed HLS response is committed only by the HTTP completion
+ * callback. A premature close leaves the sequence and output untouched.
+ * Close-delimited segments retain the legacy path: EOF alone cannot
+ * distinguish completion from truncation. */
+static int
+iptv_http_commit_segment(http_priv_t *hp, http_client_t *hc)
+{
+  iptv_mux_t *im = hp->im;
+  sbuf_t *seg = &hp->segment_sbuf;
+  size_t len;
+  int pause = 0;
+  tvh_mutex_lock(&iptv_lock);
+  len = seg->sb_ptr;
+  if (atomic_get(&hp->shutdown) || im->im_terminal_queued || hp->retry_at ||
+      !len || (hp->segment_expected && len != hp->segment_expected) ||
+      (hp->hls_encrypted && len % AES_BLOCK_SIZE)) {
+    tvh_mutex_unlock(&iptv_lock);
+    return -EIO;
+  }
+  if (hp->hls_encrypted)
+    iptv_http_data_aes128(hp, seg, 0);
+  sbuf_append(&im->mm_iptv_buffer, seg->sb_data, len);
+  sbuf_free(seg);
+  sbuf_init(seg);
+  hp->segment_buffered = 0;
+  hp->segment_expected = 0;
+  hp->last_media = mclk();
+  if (hp->recovering) {
+    hp->recovering = 0;
+    hp->recovery_until = 0;
+    tvhinfo(LS_IPTV, "R19 recovery data received");
+  }
+  if (iptv_input_recv_packets(im, len) == 1) {
+    pause = hc->hc_pause = 1;
+    hp->paused = hp->unpause = 1;
+  }
+  tvh_mutex_unlock(&iptv_lock);
+  if (pause)
+    gtimer_arm_rel(&hp->kick_timer, iptv_http_kick_cb, hp, 0);
+  return 0;
+}
+
 static int
 iptv_http_complete
   ( http_client_t *hc )
@@ -660,6 +724,8 @@ end:
     htsmsg_destroy(m);
   } else {
     if (hp->hls_segment_pending) {
+      if (hp->segment_buffered && iptv_http_commit_segment(hp, hc))
+        return -EIO;
       hp->hls_seq++;
       hp->hls_segment_pending = 0;
     }
@@ -736,6 +802,7 @@ iptv_http_free( http_priv_t *hp )
     http_client_close(hp->hc);
   sbuf_free(&hp->m3u_sbuf);
   sbuf_free(&hp->key_sbuf);
+  sbuf_free(&hp->segment_sbuf);
   htsmsg_destroy(hp->hls_m3u);
   htsmsg_destroy(hp->hls_key);
   free(hp->hls_url);
@@ -827,6 +894,13 @@ r19_recovery_tick(void *aux)
     sbuf_free(&hp->key_sbuf);
     sbuf_init(&hp->m3u_sbuf);
     sbuf_init(&hp->key_sbuf);
+    if (hp->segment_sbuf.sb_ptr)
+      tvhinfo(LS_IPTV, "HLS: discarded incomplete segment bytes=%zu",
+              (size_t)hp->segment_sbuf.sb_ptr);
+    sbuf_free(&hp->segment_sbuf);
+    sbuf_init(&hp->segment_sbuf);
+    hp->segment_buffered = 0;
+    hp->segment_expected = 0;
     htsmsg_destroy(hp->hls_m3u);
     htsmsg_destroy(hp->hls_key);
     hp->hls_m3u = hp->hls_key = NULL;
@@ -887,6 +961,7 @@ iptv_http_start
   im->im_data = hp;
   sbuf_init(&hp->m3u_sbuf);
   sbuf_init(&hp->key_sbuf);
+  sbuf_init(&hp->segment_sbuf);
   iptv_input_mux_started(mi, im, 1);
   r = r19_open_client(hp, u);
   if (r < 0)
