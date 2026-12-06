@@ -32,6 +32,7 @@
 
 #define PASS_PID_COUNT 8192
 #define PASS_START_LIMIT (188 * 12000)
+#define PASS_START_SECONDS 10
 
 typedef struct pass_muxer {
   muxer_t;
@@ -68,6 +69,10 @@ typedef struct pass_muxer {
   int pm_start_pmt;
   uint8_t *pm_start_buf;
   size_t pm_start_len;
+  int64_t pm_start_deadline;
+  uint8_t *pm_start_backup;
+  size_t pm_start_backup_len;
+  int pm_start_degraded;
 
   /* TS muxing */
   uint8_t  pm_rewrite_sdt;
@@ -748,7 +753,7 @@ pass_muxer_reconfigure(muxer_t* m, const struct streaming_start *ss)
       }
     }
     if (pm->pm_start_pid < 0)
-      pm->pm_start_wait = 0;
+      pm->pm_start_deadline = 0;
   }
 
   pm->pm_src_sid     = ss->ss_service_id;
@@ -828,9 +833,11 @@ pass_muxer_init(muxer_t* m, struct streaming_start *ss, const char *name)
     }
     if (videos == 1 && supported) {
       pm->pm_start_buf = malloc(PASS_START_LIMIT);
-      if (!pm->pm_start_buf)
+      pm->pm_start_backup = malloc(PASS_START_LIMIT);
+      if (!pm->pm_start_buf || !pm->pm_start_backup)
         return -1;
       pm->pm_start_wait = 1;
+      pm->pm_start_deadline = mclk() + sec2mono(PASS_START_SECONDS);
     }
   }
   return pass_muxer_reconfigure(m, ss);
@@ -1202,6 +1209,31 @@ pass_muxer_start_reset(pass_muxer_t *pm)
   pm->pm_start_cc = -1;
 }
 
+/* The fallback preserves the original packet sequence from the start
+ * of the file, except programme tables already written by the normal
+ * PSI path. Do not silently lose a recording just because no suitable
+ * random access point is available within the bounded search window. */
+static void
+pass_muxer_start_finish(pass_muxer_t *pm, int synchronized)
+{
+  const uint8_t *data = synchronized ? pm->pm_start_buf : pm->pm_start_backup;
+  size_t len = synchronized ? pm->pm_start_len : pm->pm_start_backup_len;
+
+  pm->pm_start_wait = 0;
+  if (!synchronized) {
+    pm->pm_start_degraded = 1;
+    tvhwarn(LS_PASS, "IPTV recording: initial access point unavailable, preserving media");
+  } else {
+    tvhdebug(LS_PASS, "IPTV recording: initial video access point found");
+  }
+  if (len && !pm->pm_error)
+    pass_muxer_write_ts_bytes((muxer_t *)pm, data, len);
+  free(pm->pm_start_buf);
+  free(pm->pm_start_backup);
+  pm->pm_start_buf = pm->pm_start_backup = NULL;
+  pm->pm_start_len = pm->pm_start_backup_len = 0;
+}
+
 static void
 pass_muxer_write_ts(muxer_t *m, pktbuf_t *pb)
 {
@@ -1216,6 +1248,11 @@ pass_muxer_write_ts(muxer_t *m, pktbuf_t *pb)
     return;
   }
   while (pm->pm_start_wait && left >= 188 && !pm->pm_error) {
+    if (mclk() >= pm->pm_start_deadline ||
+        pm->pm_start_backup_len > PASS_START_LIMIT - 188) {
+      pass_muxer_start_finish(pm, 0);
+      break;
+    }
     if (p[0] != 0x47 || (p[1] & 0x80) || (p[3] & 0xc0)) {
       pass_muxer_start_reset(pm);
       goto next;
@@ -1227,6 +1264,8 @@ pass_muxer_write_ts(muxer_t *m, pktbuf_t *pb)
       pass_muxer_write_ts_bytes(m, p, 188);
       goto next;
     }
+    memcpy(pm->pm_start_backup + pm->pm_start_backup_len, p, 188);
+    pm->pm_start_backup_len += 188;
     if (pid != pm->pm_start_pid) {
       if (pm->pm_start_len) {
         if (pm->pm_start_len > PASS_START_LIMIT - 188)
@@ -1281,12 +1320,7 @@ pass_muxer_write_ts(muxer_t *m, pktbuf_t *pb)
     if (result < 0 || (result > 0 && (!pm->pm_start_pat || !pm->pm_start_pmt))) {
       pass_muxer_start_reset(pm);
     } else if (result > 0) {
-      pm->pm_start_wait = 0;
-      pass_muxer_write_ts_bytes(m, pm->pm_start_buf, pm->pm_start_len);
-      free(pm->pm_start_buf);
-      pm->pm_start_buf = NULL;
-      pm->pm_start_len = 0;
-      tvhdebug(LS_PASS, "IPTV recording: initial video access point found");
+      pass_muxer_start_finish(pm, 1);
     }
 next:
     p += 188;
@@ -1337,10 +1371,10 @@ pass_muxer_close(muxer_t *m)
 {
   pass_muxer_t *pm = (pass_muxer_t*)m;
 
-  if (pm->pm_start_wait) {
-    tvhwarn(LS_PASS, "IPTV recording: no initial video access point found");
+  if (pm->pm_start_wait)
+    pass_muxer_start_finish(pm, 0);
+  if (pm->pm_start_degraded)
     m->m_errors++;
-  }
   if(pm->pm_spawn_pid > 0)
     spawn_kill(pm->pm_spawn_pid, tvh_kill_to_sig(pm->m_config.u.pass.m_killsig),
                pm->m_config.u.pass.m_killtimeout);
@@ -1375,6 +1409,7 @@ pass_muxer_destroy(muxer_t *m)
   free(pm->pm_pid_rewrite_cc);
   free(pm->pm_pid_buf);
   free(pm->pm_start_buf);
+  free(pm->pm_start_backup);
 
   dvb_table_parse_done(&pm->pm_pat);
   dvb_table_parse_done(&pm->pm_pmt);
