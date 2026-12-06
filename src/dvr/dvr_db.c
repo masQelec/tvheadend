@@ -119,6 +119,33 @@ out:
   return rc;
 }
 
+/* Sidecars are optional. Delete only after the main recording was
+ * successfully removed, using the same volume and inode verification.
+ * A missing or inaccessible sidecar never authorizes a path unlink. */
+static void
+g3bd_dvr_usb_delete_sidecars(const char *filename, const char *token)
+{
+  static const char *const extensions[] = { "sm", "edl", "txt" };
+  const char *dot = strrchr(filename, '.');
+  const char *slash = strrchr(filename, '/');
+  char path[PATH_MAX];
+  size_t stem, i;
+
+  if (!dot || !slash || dot <= slash || !token)
+    return;
+  stem = dot - filename + 1;
+  if (stem + 4 > sizeof(path))
+    return;
+  memcpy(path, filename, stem);
+  for (i = 0; i < ARRAY_SIZE(extensions); i++) {
+    if (!strcmp(dot + 1, extensions[i]))
+      continue;
+    strcpy(path + stem, extensions[i]);
+    if (g3bd_dvr_usb_delete_file(path, token) && errno != ENOENT)
+      tvhwarn(LS_DVR, "USB sidecar cleanup incomplete: %s", strerror(errno));
+  }
+}
+
 /* Once a USB filename is removed, its retained token is no longer
  * evidence that an on-disk recording still exists. A persistent destroy
  * must nevertheless be blocked for any remaining USB filename. */
@@ -5617,6 +5644,7 @@ dvr_entry_delete(dvr_entry_t *de)
           if (g3bd_dvr_usb_delete_file(filename, usb_token)) {
             r = -(errno ? errno : EIO);
           } else {
+            g3bd_dvr_usb_delete_sidecars(filename, usb_token);
             r = 0;
           }
         } else {
@@ -5905,6 +5933,8 @@ dvr_entry_recover_open_files(dvr_entry_t *de)
   htsmsg_t *m;
   int interrupted = 0;
 
+  if (!de->de_files)
+    return 0;
   HTSMSG_FOREACH(f, de->de_files) {
     m = htsmsg_field_get_map(f);
     if (!m || htsmsg_get_u32_or_default(m, "g3bd_file_open", 0) != 1)
