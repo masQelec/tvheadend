@@ -3536,7 +3536,7 @@ dvr_entry_class_save(idnode_t *self, char *filename, size_t fsize)
   htsmsg_t *m = htsmsg_create_map(), *e, *l, *c, *info;
   htsmsg_field_t *f;
   char ubuf[UUID_HEX_SIZE];
-  const char *filename2;
+  const char *filename2, *usb_token;
   int64_t s64;
 
   idnode_save(&de->de_id, m);
@@ -3551,6 +3551,11 @@ dvr_entry_class_save(idnode_t *self, char *filename, size_t fsize)
         if (filename2) {
           c = htsmsg_create_map();
           htsmsg_add_str(c, "filename", filename2);
+          /* Preserve the original volume identity verbatim. Never infer
+           * it from whichever device happens to be mounted at save time. */
+          usb_token = htsmsg_get_str(e, "g3bd_usb_volume_id");
+          if (usb_token)
+            htsmsg_add_str(c, "g3bd_usb_volume_id", usb_token);
           if (info)
             htsmsg_add_msg(c, "info", htsmsg_copy(info));
           if (!htsmsg_get_s64(e, "start", &s64))
