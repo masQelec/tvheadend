@@ -21,6 +21,7 @@
 #include "http.h"
 #include "iptv_private.h"
 #include "channels.h"
+#include "dvr/dvr.h"
 #include "htsp_server.h"
 #include "download.h"
 #include "epggrab.h"
@@ -28,6 +29,30 @@
 
 #include <fcntl.h>
 #include <sys/stat.h>
+
+/* Automatic playlist maintenance must preserve channels referenced by
+ * pending or running DVR entries. Manual administrator deletion retains
+ * its existing semantics. The download callback owns global_lock. */
+static int
+iptv_auto_mux_has_pending_dvr(mpegts_mux_t *mm)
+{
+  mpegts_service_t *ms;
+  idnode_list_mapping_t *ilm;
+  dvr_entry_t *de;
+
+  lock_assert(&global_lock);
+  LIST_FOREACH(ms, &mm->mm_services, s_dvb_mux_link) {
+    LIST_FOREACH(ilm, &ms->s_channels, ilm_in1_link) {
+      channel_t *ch = (channel_t *)ilm->ilm_in2;
+      LIST_FOREACH(de, &ch->ch_dvrs, de_channel_link) {
+        if (de->de_sched_state == DVR_SCHEDULED ||
+            de->de_sched_state == DVR_RECORDING)
+          return 1;
+      }
+    }
+  }
+  return 0;
+}
 
 typedef struct auto_private {
   iptv_network_t *in_network;
@@ -978,11 +1003,11 @@ r11_reconcile_cuids(iptv_network_t *in, htsmsg_t *items,
    * Explicit per-item pointers prevent accidental CUID/URL adoption. */
   LIST_FOREACH(mm, &in->mn_muxes, mm_network_link) {
     old_count++;
-    if (!mm->mm_active) continue;
+    if (!mm->mm_active && !iptv_auto_mux_has_pending_dvr(mm)) continue;
     for (i = 0; i < n; i++)
       if (plan[i].mux == (iptv_mux_t *)mm) break;
     if (i == n) {
-      reason = "obsolete_mux_active";
+      reason = mm->mm_active ? "obsolete_mux_active" : "obsolete_mux_pending_dvr";
       goto done;
     }
   }
@@ -1493,6 +1518,11 @@ iptv_auto_network_process(void *aux, const char *last_url,
         if (mm->mm_active) {
           ((iptv_mux_t *)mm)->im_delete_flag = 0;
           tvhinfo(LS_IPTV, "R12 obsolete active mux retained until next refresh");
+          continue;
+        }
+        if (iptv_auto_mux_has_pending_dvr(mm)) {
+          ((iptv_mux_t *)mm)->im_delete_flag = 0;
+          tvhinfo(LS_IPTV, "R15 obsolete mux with pending DVR retained until next refresh");
           continue;
         }
         mm->mm_delete(mm, 1);
