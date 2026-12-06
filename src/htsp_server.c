@@ -23,6 +23,7 @@
 
 #include "dvr/dvr_usb_storage.h"
 #include "dvr/dvr_usb_secure_open.h"
+#include "dvr/r21_ts_view.h"
 
 #include "tvheadend.h"
 #include "atomic.h"
@@ -228,6 +229,9 @@ typedef struct htsp_file {
   LIST_ENTRY(htsp_file) hf_link;
   int hf_id;          // ID sent to client
   int hf_fd;          // Our file descriptor
+  r21_segment_t *hf_segments;
+  uint8_t *hf_offsets;
+  r21_segment_view_t hf_view;
   char *hf_path;      // For logging
   uint32_t  hf_de_id; // Associated dvr entry
   th_subscription_t *hf_subscription;
@@ -855,6 +859,13 @@ htsp_file_destroy(htsp_file_t *hf)
   }
   free(hf->hf_path);
   close(hf->hf_fd);
+  if (hf->hf_segments) {
+    size_t i;
+    for (i = 0; i < hf->hf_view.count; i++)
+      close(hf->hf_segments[i].fd);
+    free(hf->hf_segments);
+    free(hf->hf_offsets);
+  }
   free(hf);
 }
 
@@ -3153,6 +3164,111 @@ htsp_method_filter_stream(htsp_connection_t *htsp, htsmsg_t *in)
 /**
  * Open file
  */
+/* Completed TS only. Snapshot authorized descriptors under global_lock,
+ * index outside the lock, then verify that the DVR still exists and is
+ * accessible before publishing the handle. Never skip unavailable files.
+ */
+static htsmsg_t *
+r21_htsp_open_segments(htsp_connection_t *htsp, dvr_entry_t *de)
+{
+  htsmsg_field_t *field;
+  size_t count = 0, i = 0, j;
+  r21_segment_t *segments = NULL;
+  uint8_t *offsets = NULL;
+  r21_segment_view_t view;
+  struct stat st;
+  uint32_t id = idnode_get_short_uuid(&de->de_id);
+  char uuid[UUID_HEX_SIZE], current[UUID_HEX_SIZE];
+  char *path = NULL;
+  htsmsg_t *rep;
+  htsp_file_t *hf;
+  int fd = -1, rc;
+  idnode_uuid_as_str(&de->de_id, uuid);
+  HTSMSG_FOREACH(field, de->de_files) count++;
+  if (count < 2 || count > 128)
+    return htsp_error(htsp, N_("Unsupported recording segment count"));
+  segments = calloc(count, sizeof(*segments));
+  offsets = malloc(count * R21_PID_COUNT);
+  if (!segments || !offsets) goto fail;
+  HTSMSG_FOREACH(field, de->de_files) {
+    htsmsg_t *file = htsmsg_field_get_map(field);
+    const char *name = file ? htsmsg_get_str(file, "filename") : NULL;
+    const char *token = file ? htsmsg_get_str(file, "g3bd_usb_volume_id") : NULL;
+    size_t len = name ? strlen(name) : 0;
+    if (len < 3 || strcmp(name + len - 3, ".ts")) goto fail;
+    if (htsmsg_get_u32_or_default(file, "g3bd_file_open", 0)) goto fail;
+    if (token || !strncmp(name, "/var/media/", 11))
+      fd = r21_htsp_open_usb_file(name, token);
+    else
+      fd = tvh_open(name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK, 0);
+    if (fd < 0 || fstat(fd, &st) || !S_ISREG(st.st_mode) ||
+        st.st_size <= 0 || st.st_size % 188) goto fail;
+    if (!i) {
+      path = strdup(name);
+      if (!path) goto fail;
+    }
+    segments[i].fd = fd;
+    segments[i].size = st.st_size;
+    i++;
+    fd = -1;
+  }
+  if (r21_view_init(&view, segments, count)) goto fail;
+  tvh_mutex_unlock(&global_lock);
+  rc = r21_ts_index(segments, count, offsets);
+  tvh_mutex_lock(&global_lock);
+  de = dvr_entry_find_by_id(id);
+  if (rc || !de || de->de_sched_state != DVR_COMPLETED ||
+      strcmp(idnode_uuid_as_str(&de->de_id, current), uuid) ||
+      dvr_entry_verify(de, htsp->htsp_granted_access, 1))
+    goto fail;
+  /* Recheck the file list after unlocked indexing, not just the ID. */
+  j = 0;
+  HTSMSG_FOREACH(field, de->de_files) {
+    htsmsg_t *file = htsmsg_field_get_map(field);
+    const char *name = file ? htsmsg_get_str(file, "filename") : NULL;
+    const char *token = file ? htsmsg_get_str(file, "g3bd_usb_volume_id") : NULL;
+    struct stat pinned, now;
+    if (!name || j >= count) goto fail;
+    if (token || !strncmp(name, "/var/media/", 11))
+      fd = r21_htsp_open_usb_file(name, token);
+    else
+      fd = tvh_open(name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK, 0);
+    if (fd < 0 || fstat(fd, &now) || fstat(segments[j].fd, &pinned) ||
+        now.st_dev != pinned.st_dev || now.st_ino != pinned.st_ino ||
+        now.st_size != segments[j].size || pinned.st_size != segments[j].size)
+      goto fail;
+    close(fd);
+    fd = -1;
+    j++;
+  }
+  if (j != count) goto fail;
+  fd = dup(segments[0].fd);
+  if (fd < 0) goto fail;
+  rep = htsp_file_open(htsp, path, fd, de);
+  fd = -1; /* htsp_file_open consumes descriptor on success or failure */
+  hf = htsp_file_find(htsp, rep);
+  if (!hf) {
+    free(path);
+    for (j = 0; j < i; j++) close(segments[j].fd);
+    free(segments);
+    free(offsets);
+    return rep;
+  }
+  hf->hf_segments = segments;
+  hf->hf_offsets = offsets;
+  hf->hf_view = view;
+  htsmsg_set_s64(rep, "size", view.size);
+  free(path);
+  return rep;
+fail:
+  if (fd >= 0) close(fd);
+  for (j = 0; j < i; j++) close(segments[j].fd);
+  free(segments);
+  free(offsets);
+  free(path);
+  return htsp_error(htsp, N_("Recording segments unavailable"));
+}
+
 static htsmsg_t *
 htsp_method_file_open(htsp_connection_t *htsp, htsmsg_t *in)
 {
@@ -3176,6 +3292,13 @@ htsp_method_file_open(htsp_connection_t *htsp, htsmsg_t *in)
     if (dvr_entry_verify(de, htsp->htsp_granted_access, 1))
       return htsp_error(htsp, N_("User does not have access"));
 
+    if (de->de_sched_state == DVR_COMPLETED && de->de_files &&
+        htsmsg_field_first(de->de_files) != htsmsg_field_last(de->de_files)) {
+      const char *last_name = dvr_get_filename(de);
+      size_t len = last_name ? strlen(last_name) : 0;
+      if (len >= 3 && !strcmp(last_name + len - 3, ".ts"))
+        return r21_htsp_open_segments(htsp, de);
+    }
     filename = dvr_get_filename(de);
 
     if (filename == NULL)
@@ -3226,8 +3349,32 @@ htsp_method_file_read(htsp_connection_t *htsp, htsmsg_t *in)
   if(hf == NULL)
     return htsp_error(htsp, N_("Invalid file"));
 
-  if(htsmsg_get_s64(in, "size", &size))
+  if(htsmsg_get_s64(in, "size", &size) || size < 0 || size > 16 * 1024 * 1024)
     return htsp_error(htsp, N_("Invalid parameters"));
+
+  if (hf->hf_segments) {
+    r21_segment_view_t view = hf->hf_view;
+    ssize_t n;
+    void *data = malloc(size ? (size_t)size : 1);
+    if (!data) return htsp_error(htsp, N_("Not enough memory"));
+    if (!htsmsg_get_s64(in, "offset", &off) &&
+        r21_view_seek(&view, off, SEEK_SET) < 0) {
+      free(data);
+      return htsp_error(htsp, N_("Seek error"));
+    }
+    tvh_mutex_unlock(&global_lock);
+    n = r21_ts_read(&view, hf->hf_offsets, data, (size_t)size);
+    tvh_mutex_lock(&global_lock);
+    if (n < 0) {
+      free(data);
+      return htsp_error(htsp, N_("Read error"));
+    }
+    hf->hf_view = view;
+    htsp_file_update_stats(hf, n);
+    rep = htsmsg_create_map();
+    htsmsg_add_bin_alloc(rep, "data", data, n);
+    return rep;
+  }
 
   fd = hf->hf_fd;
 
@@ -3318,7 +3465,7 @@ htsp_method_file_stat(htsp_connection_t *htsp, htsmsg_t *in)
   tvh_mutex_unlock(&global_lock);
   rep = htsmsg_create_map();
   if(!fstat(fd, &st)) {
-    htsmsg_add_s64(rep, "size", st.st_size);
+    htsmsg_add_s64(rep, "size", hf->hf_segments ? hf->hf_view.size : st.st_size);
     htsmsg_add_s64(rep, "mtime", st.st_mtime);
   }
   tvh_mutex_lock(&global_lock);
@@ -3357,6 +3504,13 @@ htsp_method_file_seek(htsp_connection_t *htsp, htsmsg_t *in)
     whence = SEEK_SET;
   }
 
+  if (hf->hf_segments) {
+    off = r21_view_seek(&hf->hf_view, off, whence);
+    if (off < 0) return htsp_error(htsp, N_("Seek error"));
+    rep = htsmsg_create_map();
+    htsmsg_add_s64(rep, "offset", off);
+    return rep;
+  }
   fd = hf->hf_fd;
   tvh_mutex_unlock(&global_lock);
 
