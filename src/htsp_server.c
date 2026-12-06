@@ -3293,7 +3293,7 @@ htsp_method_file_open(htsp_connection_t *htsp, htsmsg_t *in)
       return htsp_error(htsp, N_("User does not have access"));
 
     if (de->de_sched_state == DVR_COMPLETED && de->de_files &&
-        htsmsg_field_first(de->de_files) != htsmsg_field_last(de->de_files)) {
+        HTSMSG_FIRST(de->de_files) != htsmsg_field_last(de->de_files)) {
       const char *last_name = dvr_get_filename(de);
       size_t len = last_name ? strlen(last_name) : 0;
       if (len >= 3 && !strcmp(last_name + len - 3, ".ts"))
