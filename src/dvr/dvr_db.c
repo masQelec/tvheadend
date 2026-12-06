@@ -3631,6 +3631,8 @@ dvr_entry_class_save(idnode_t *self, char *filename, size_t fsize)
           usb_token = htsmsg_get_str(e, "g3bd_usb_volume_id");
           if (usb_token)
             htsmsg_add_str(c, "g3bd_usb_volume_id", usb_token);
+          if (htsmsg_get_u32_or_default(e, "g3bd_file_open", 0) == 1)
+            htsmsg_add_u32(c, "g3bd_file_open", 1);
           if (info)
             htsmsg_add_msg(c, "info", htsmsg_copy(info));
           if (!htsmsg_get_s64(e, "start", &s64))
@@ -5871,6 +5873,12 @@ dvr_entry_file_moved(const char *src, const char *dst)
       if ((m = htsmsg_field_get_map(f)) != NULL) {
         filename = htsmsg_get_str(m, "filename");
         if (filename && strcmp(filename, src) == 0) {
+          /* Path-only external move notification cannot prove volume
+           * identity. Never rebind removable recording metadata. */
+          if (htsmsg_get_str(m, "g3bd_usb_volume_id") ||
+              !strncmp(filename, "/var/media/", 11) ||
+              !strncmp(dst, "/var/media/", 11))
+            continue;
           htsmsg_set_str(m, "filename", dst);
           dvr_vfs_refresh_entry(de);
           r = 0;
@@ -5887,6 +5895,33 @@ dvr_entry_file_moved(const char *src, const char *dst)
 /**
  *
  */
+/* A persisted open-file marker can only be consumed during startup.
+ * Keep the original file and its timestamps, and remember the gap even
+ * if a new recording session subsequently clears de_last_error. */
+static int
+dvr_entry_recover_open_files(dvr_entry_t *de)
+{
+  htsmsg_field_t *f;
+  htsmsg_t *m;
+  int interrupted = 0;
+
+  HTSMSG_FOREACH(f, de->de_files) {
+    m = htsmsg_field_get_map(f);
+    if (!m || htsmsg_get_u32_or_default(m, "g3bd_file_open", 0) != 1)
+      continue;
+    htsmsg_delete_field(m, "g3bd_file_open");
+    interrupted = 1;
+  }
+  if (interrupted) {
+    if (de->de_input_gaps < UINT32_MAX)
+      de->de_input_gaps++;
+    if (de->de_last_error == SM_CODE_OK)
+      de->de_last_error = SM_CODE_DATA_TIMEOUT;
+    tvhwarn(LS_DVR, "DVR startup: interrupted recording file retained");
+  }
+  return interrupted;
+}
+
 void
 dvr_entry_init(void)
 {
@@ -5929,7 +5964,13 @@ dvr_entry_init(void)
   htsmsg_destroy(rere);
   /* update the entry timers, call rerecord */
   for (de1 = LIST_FIRST(&dvrentries); de1; de1 = de2) {
+    int interrupted;
     de2 = LIST_NEXT(de1, de_global_link);
+    interrupted = dvr_entry_recover_open_files(de1);
+    /* Queue the recovered metadata before timer reconstruction, which
+     * may complete or replace this entry through the rerecord policy. */
+    if (interrupted)
+      idnode_changed(&de1->de_id);
     dvr_entry_set_timer(de1);
   }
 

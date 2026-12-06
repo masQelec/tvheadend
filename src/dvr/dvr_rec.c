@@ -1127,6 +1127,9 @@ dvr_rec_register_filename(dvr_entry_t *de, const char *filename)
 
   m = htsmsg_create_map();
   htsmsg_add_str(m, "filename", filename);
+  /* Explicit lifecycle marker: old entries without it are not inferred
+   * to have been interrupted. */
+  htsmsg_add_u32(m, "g3bd_file_open", 1);
   htsmsg_add_msg(de->de_files, NULL, m);
 }
 
@@ -2410,8 +2413,10 @@ dvr_thread_epilog(dvr_entry_t *de, const char *dvr_postproc)
   prch->prch_muxer = NULL;
 
   if ((f = htsmsg_field_last(de->de_files)) != NULL &&
-      (e = htsmsg_field_get_map(f)) != NULL)
+      (e = htsmsg_field_get_map(f)) != NULL) {
     htsmsg_set_s64(e, "stop", gclk());
+    htsmsg_delete_field(e, "g3bd_file_open");
+  }
 
   if(dvr_postproc && dvr_postproc[0])
     dvr_spawn_cmd(de, dvr_postproc, NULL, 0);
