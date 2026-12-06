@@ -141,7 +141,7 @@ htsmsg_t *parse_m3u
   char *p, *x, *y;
   char *charset_id = intlconv_charset_id(charset, 0, 1);
   const char *multi_name;
-  int delim;
+  int delim, pending_extinf = 0, incomplete_extinf = 0;
   htsmsg_t *m = htsmsg_create_map();
   htsmsg_t *item = NULL, *l = NULL, *t, *key = NULL;
   char buf[512];
@@ -155,6 +155,9 @@ htsmsg_t *parse_m3u
   }
   while (*data) {
     if (strncmp(data, "#EXTINF:", 8) == 0) {
+      if (pending_extinf)
+        incomplete_extinf = 1;
+      pending_extinf = 1;
       if (item == NULL)
         item = htsmsg_create_map();
       data += 8;
@@ -294,6 +297,7 @@ multi:
       }
 
       htsmsg_add_str(item, "m3u-url", get_url(buf, sizeof(buf), p, url));
+      pending_extinf = 0;
     } else if (item) {
       htsmsg_destroy(item);
       item = NULL;
@@ -314,6 +318,8 @@ multi:
     l = htsmsg_create_list();
   if (item != NULL)
     htsmsg_destroy(item);
+  if (pending_extinf || incomplete_extinf)
+    htsmsg_add_bool(m, "incomplete-extinf", 1);
   htsmsg_add_msg(m, "items", l);
   return m;
 }
