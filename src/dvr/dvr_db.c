@@ -3270,6 +3270,11 @@ dvr_stop_recording(dvr_entry_t *de, int stopcode, int saveconf, int clone)
       de->de_last_error != SM_CODE_OK)
     stopcode = de->de_last_error;
 
+  /* The recording worker has joined: its gap count is now stable.
+   * Never replace explicit cancellation or storage failures. */
+  if (stopcode == SM_CODE_OK && de->de_input_gaps)
+    stopcode = SM_CODE_DATA_TIMEOUT;
+
   de->de_dont_reschedule = 1;
 
   if (stopcode != SM_CODE_INVALID_TARGET &&
@@ -5021,6 +5026,14 @@ const idclass_t dvr_entry_class = {
       .name     = N_("Errors"),
       .desc     = N_("Number of errors that occurred during recording."),
       .off      = offsetof(dvr_entry_t, de_errors),
+      .opts     = PO_RDONLY | PO_ADVANCED,
+    },
+    {
+      .type     = PT_U32,
+      .id       = "input_gaps",
+      .name     = N_("Recording input gaps"),
+      .desc     = N_("Number of prolonged gaps in recording input."),
+      .off      = offsetof(dvr_entry_t, de_input_gaps),
       .opts     = PO_RDONLY | PO_ADVANCED,
     },
     {
