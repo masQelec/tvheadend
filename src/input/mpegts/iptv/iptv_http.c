@@ -51,6 +51,7 @@ typedef struct http_priv {
   uint64_t       off;
   char          *host_url;
   int64_t        hls_seq;
+  int            hls_segment_pending; /* worker-owned until close */
   char          *hls_url;
   uint8_t        hls_url2;
   uint8_t        hls_encrypted;
@@ -134,13 +135,12 @@ iptv_http_get_url( http_priv_t *hp, htsmsg_t *m )
         hp->hls_url = strdup(hp->hc->hc_url);
     }
     if (seq >= 0 && hp->hls_seq) {
-      for (; seq < hp->hls_seq; seq++) {
-        if (items) {
-          f = HTSMSG_FIRST(items);
-          if (f)
-            htsmsg_field_destroy(items, f);
-        }
+      while (seq < hp->hls_seq && items && (f = HTSMSG_FIRST(items))) {
+        htsmsg_field_destroy(items, f);
+        seq++;
       }
+      if (seq > hp->hls_seq)
+        hp->hls_seq = seq;
     } else {
       if (seq >= 0)
         hp->hls_seq = seq;
@@ -186,7 +186,7 @@ iptv_http_get_url( http_priv_t *hp, htsmsg_t *m )
           hp->hls_m3u = m;
           htsmsg_destroy(hp->hls_key);
           hp->hls_key = key;
-          hp->hls_seq++;
+          hp->hls_segment_pending = 1;
         }
         return (char *)s;
       }
@@ -226,21 +226,16 @@ iptv_http_data_aes128 ( http_priv_t *hp, sbuf_t *sb, int off )
 static void
 iptv_http_kick_cb( void *aux )
 {
-  http_client_t *hc = aux;
-  http_priv_t *hp;
-  iptv_mux_t *im;
+  http_priv_t *hp = aux;
+  iptv_mux_t *im = hp->im;
 
-  if (hc == NULL) return;
-  hp = hc->hc_aux;
-  if (hp == NULL) return;
-  im = hp->im;
-  if (im == NULL) return;
-
+  tvh_mutex_lock(&iptv_lock);
   if (hp->unpause) {
     hp->unpause = 0;
-    if (im->mm_active && !atomic_get(&hp->shutdown))
+    if (im->mm_active && !atomic_get(&hp->shutdown) && !im->im_terminal_queued)
       mtimer_arm_rel(&im->im_pause_timer, iptv_input_unpause, im, sec2mono(1));
   }
+  tvh_mutex_unlock(&iptv_lock);
 }
 
 /*
@@ -374,7 +369,7 @@ iptv_http_data
   tvh_mutex_unlock(&iptv_lock);
 
   if (pause)
-    gtimer_arm_rel(&hp->kick_timer, iptv_http_kick_cb, hc, 0);
+    gtimer_arm_rel(&hp->kick_timer, iptv_http_kick_cb, hp, 0);
   return 0;
 }
 
@@ -477,7 +472,8 @@ iptv_http_complete
   int r, result = 0;
   char * absolute_key_url = NULL;
 
-  if (hp == NULL || atomic_get(&hp->shutdown) || hp->im == NULL)
+  if (hp == NULL || atomic_get(&hp->shutdown) || hp->im == NULL ||
+      hc->hc_code != HTTP_STATUS_OK)
     return 0;
 
   if (hp->m3u_header) {
@@ -549,6 +545,10 @@ end:
     free(absolute_key_url);
     htsmsg_destroy(m);
   } else {
+    if (hp->hls_segment_pending) {
+      hp->hls_seq++;
+      hp->hls_segment_pending = 0;
+    }
     if (hp->hls_url && hp->hls_m3u) {
       m = hp->hls_m3u;
       hp->hls_m3u = NULL;
@@ -579,7 +579,8 @@ iptv_http_complete_key
   http_priv_t *hp = hc->hc_aux;
   int result;
 
-  if (hp == NULL || atomic_get(&hp->shutdown))
+  if (hp == NULL || atomic_get(&hp->shutdown) ||
+      hc->hc_code != HTTP_STATUS_OK)
     return 0;
   tvhtrace(LS_IPTV, "received key len %d", hp->key_sbuf.sb_ptr);
   if (hp->key_sbuf.sb_ptr != AES_BLOCK_SIZE) {
@@ -721,6 +722,7 @@ r19_recovery_tick(void *aux)
     hp->hls_url = hp->hls_url_after_key = hp->hls_key_url = hp->host_url = NULL;
     hp->m3u_header = hp->hls_url2 = hp->hls_encrypted = hp->finite_end = 0;
     hp->hls_aes128.tmp_len = 0;
+    hp->hls_segment_pending = 0;
     hp->off = 0;
     iptv_input_recv_flush(im);
     sbuf_reset(&im->mm_iptv_buffer, IPTV_BUF_SIZE);
@@ -733,7 +735,7 @@ r19_recovery_tick(void *aux)
     if (!r)
       r = r19_open_client(hp, &u);
     urlreset(&u);
-    if (r < 0)
+    if (r != 0)
       r19_schedule_retry(hp, mclk());
     tvhinfo(LS_IPTV, "R19 HTTP recovery attempt: result=%d", r);
   }
