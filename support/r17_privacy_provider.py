@@ -6,11 +6,16 @@ printing credentials. No requests to external hosts are made. This is the
 provider half of the integration test, not the Tvheadend scenario driver.
 """
 import argparse
+import base64
+import binascii
+import hmac
 import json
+import os
 import secrets
+import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from r17_log_audit import REQUIRED
 
@@ -44,6 +49,7 @@ def main():
     parser.add_argument("--segment", type=Path, required=True,
                         help="local synthetic MPEG-TS audio/video fixture")
     args = parser.parse_args()
+    os.umask(0o077)
     args.output.mkdir(mode=0o700, parents=True, exist_ok=False)
     segment = args.segment.read_bytes()
     if not segment or len(segment) % 188:
@@ -51,6 +57,13 @@ def main():
     manifest = make_manifest()
     with (args.output / "manifest.json").open("x") as f:
         json.dump(manifest, f, indent=2)
+
+    event_lock = threading.Lock()
+
+    def record_event(event):
+        with event_lock:
+            with (args.output / "provider-events.jsonl").open("a") as f:
+                f.write(json.dumps(event) + "\n")
 
     def marker(name, index=0):
         return manifest[name]["markers"][index]
@@ -72,11 +85,33 @@ def main():
                 return
             # Verify which synthetic markers reached the provider in the
             # request target or headers. Record indices, never values.
-            received = self.path + "\n" + str(self.headers)
-            found = [
-                i for i, value in enumerate(manifest[route]["markers"])
-                if value in received
-            ]
+            target = unquote(self.path)
+            headers = str(self.headers)
+            authorization = self.headers.get("Authorization", "")
+            basic = b""
+            if authorization.lower().startswith("basic "):
+                try:
+                    basic = base64.b64decode(authorization[6:], validate=True)
+                except (ValueError, binascii.Error):
+                    pass
+            values = manifest[route]["markers"]
+            target_seen = [i for i, value in enumerate(values) if value in target]
+            header_seen = [i for i, value in enumerate(values) if value in headers]
+            basic_seen = [i for i, value in enumerate(values) if value.encode() in basic]
+            found = sorted(set(target_seen + header_seen + basic_seen))
+            self.event = {
+                "scenario": route, "markers_seen": found,
+                "target_seen": target_seen, "header_seen": header_seen,
+                "basic_seen": basic_seen,
+                "resource": "playlist" if path.endswith(".m3u8") else "stream",
+            }
+            if route == "http_request":
+                expected = (marker(route, 1) + ":" + marker(route, 2)).encode()
+                if not hmac.compare_digest(basic, expected):
+                    self.respond(401, b"authentication required", extra=[
+                        ("WWW-Authenticate", 'Basic realm="R17 fixture"')
+                    ])
+                    return
             if route == "hls_uri" and path.endswith(".m3u8"):
                 body = ("#EXTM3U\n#EXT-X-VERSION:3\n"
                         "#EXT-X-TARGETDURATION:10\n#EXTINF:10,\n"
@@ -88,17 +123,20 @@ def main():
                              [("Set-Cookie", "fixture=" + marker(route, 1))])
             elif route == "http_redirect":
                 self.respond(302, b"", extra=[
-                    ("Location", "invalid-" + marker(route, 1))
+                    ("Location", "http://[" + marker(route, 1) + "/")
                 ])
             elif route == "libav_http":
                 self.respond(403, b"", reason=marker(route, 1))
             else:
                 self.respond(200, segment, "video/mp2t")
-            with (args.output / "provider-events.jsonl").open("a") as f:
-                f.write(json.dumps({"scenario": route, "markers_seen": found}) + "\n")
+
 
         def respond(self, status, body, content_type="text/plain",
                     extra=(), reason=None):
+            event = getattr(self, "event", None)
+            if event is not None:
+                record_event(dict(event, response_status=status,
+                                  response_bytes=len(body)))
             self.send_response(status, reason)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
@@ -106,8 +144,12 @@ def main():
             for key, value in extra:
                 self.send_header(key, value)
             self.end_headers()
-            self.wfile.write(body)
-            self.close_connection = True
+            try:
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            finally:
+                self.close_connection = True
 
     ThreadingHTTPServer((args.bind, args.port), Handler).serve_forever()
 
