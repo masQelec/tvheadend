@@ -805,7 +805,8 @@ typedef struct {
 static int
 r11_reconcile_cuids(iptv_network_t *in, htsmsg_t *items,
                     const http_arg_list_t *remove_args,
-                    const http_arg_list_t *ignore_args, int ignore_path)
+                    const http_arg_list_t *ignore_args, int ignore_path,
+                    r11_cuid_plan_t **out_plan, size_t *out_count)
 {
   htsmsg_field_t *f;
   htsmsg_t *item;
@@ -878,7 +879,7 @@ r11_reconcile_cuids(iptv_network_t *in, htsmsg_t *items,
             !strcmp(name, im->mm_iptv_svcname)) &&
           !(epgid && *epgid && im->mm_iptv_epgid &&
             !strcmp(epgid, im->mm_iptv_epgid)))
-        goto done;
+        continue;
       plan[i].mux = im;
     }
     if (plan[i].mux) {
@@ -932,36 +933,14 @@ r11_reconcile_cuids(iptv_network_t *in, htsmsg_t *items,
     }
   }
 
-  /* An unmatched old and new entry can mean a simultaneous URL change.
-   * Do not guess its identity or silently discard its recordings. */
+  /* Unmatched entries are replacements/additions, not guessed identities.
+   * Keep old muxes until the import has accepted every new entry.
+   * Explicit per-item pointers prevent accidental CUID/URL adoption. */
   LIST_FOREACH(mm, &in->mn_muxes, mm_network_link)
     old_count++;
-  if (matched < old_count && matched < n)
-    goto done;
-
-  /* No surviving/new CUID may belong to a mux outside the plan. */
-  LIST_FOREACH(mm, &in->mn_muxes, mm_network_link) {
-    im = (iptv_mux_t *)mm;
-    for (i = 0; i < n; i++)
-      if (plan[i].mux == im) break;
-    if (i != n || !im->mm_iptv_cuid) continue;
-    for (j = 0; j < n; j++)
-      if (!strcmp(im->mm_iptv_cuid,
-                  htsmsg_get_str(plan[j].item, "CUID")))
-        goto done;
-  }
-
-  /* All existing matched objects retain their UUID and service links.
-   * Update the complete mapping before calling the ordinary importer. */
-  for (i = 0; i < n; i++) {
-    if (!plan[i].replacement) continue;
-    free(plan[i].mux->mm_iptv_cuid);
-    plan[i].mux->mm_iptv_cuid = plan[i].replacement;
-    plan[i].replacement = NULL;
-  }
-  for (i = 0; i < n; i++)
-    if (plan[i].mux)
-      idnode_changed(&plan[i].mux->mm_id);
+  *out_plan = plan;
+  *out_count = n;
+  plan = NULL;
   tvhinfo(LS_IPTV, "R11 CUID migration: matched %zu, changed %zu, new %zu, obsolete %zu",
           matched, changed, n - matched, old_count - matched);
   rc = 1;
@@ -984,7 +963,8 @@ iptv_auto_network_process_m3u_item(iptv_network_t *in,
                                    const http_arg_list_t *ignore_args,
                                    int ignore_path,
                                    int64_t chnum, htsmsg_t *item,
-                                   int *total, int *count)
+                                   int *total, int *count,
+                                   int migration, iptv_mux_t *planned)
 {
   htsmsg_t *conf;
   htsmsg_field_t *f;
@@ -1137,7 +1117,9 @@ skip_url:
 
   /* CUID takes precedence. URL matching only adopts a legacy mux with
    * no CUID, never a mux already belonging to another stable identity. */
-  if (cuid) {
+  if (migration) {
+    by_cuid = planned;
+  } else if (cuid) {
     LIST_FOREACH(mm, &in->mn_muxes, mm_network_link) {
       im = (iptv_mux_t *)mm;
       if (im->mm_iptv_cuid && strcmp(im->mm_iptv_cuid, cuid) == 0) {
@@ -1149,7 +1131,7 @@ skip_url:
   LIST_FOREACH(mm, &in->mn_muxes, mm_network_link) {
     im = (iptv_mux_t *)mm;
     if ((by_cuid && im == by_cuid) ||
-        (!by_cuid && !im->mm_iptv_cuid &&
+        (!migration && !by_cuid && !im->mm_iptv_cuid &&
          strcmp(im->mm_iptv_url_cmpid ?: (im->mm_iptv_url ?: ""), url2) == 0)) {
       if (cuid && !im->mm_iptv_cuid) {
         im->mm_iptv_cuid = strdup(cuid);
@@ -1331,7 +1313,8 @@ skip_url:
     htsmsg_add_s32(conf, "spriority", smuxprio);
 
   im = iptv_mux_create0(in, NULL, conf);
-  mpegts_mux_post_create((mpegts_mux_t *)im);
+  if (im)
+    mpegts_mux_post_create((mpegts_mux_t *)im);
   htsmsg_destroy(conf);
 
   if (im) {
@@ -1361,13 +1344,16 @@ iptv_auto_network_process_m3u(iptv_network_t *in, char *data,
   int total = 0, count = 0;
   htsmsg_t *m, *items, *item;
   htsmsg_field_t *f;
-  int ret = 0;
+  int ret = 0, migration = 0;
+  r11_cuid_plan_t *plan = NULL;
+  size_t nplan = 0, i = 0;
 
   m = parse_m3u(data, in->in_ctx_charset, host_url);
   items = htsmsg_get_list(m, "items");
-  if (items &&
-      (r11_reconcile_cuids(in, items, remove_args, ignore_args, ignore_path) < 0 ||
-       g3an_preflight(in, items))) {
+  if (items)
+    migration = r11_reconcile_cuids(in, items, remove_args, ignore_args,
+                                    ignore_path, &plan, &nplan);
+  if (items && (migration < 0 || (!migration && g3an_preflight(in, items)))) {
     htsmsg_destroy(m);
     return -1;
   }
@@ -1376,9 +1362,27 @@ iptv_auto_network_process_m3u(iptv_network_t *in, char *data,
       if ((item = htsmsg_field_get_map(f)) == NULL) continue;
       iptv_auto_network_process_m3u_item(in, last_url,
                                          remove_args, ignore_args, ignore_path,
-                                         chnum, item, &total, &count);
-      
+                                         chnum, item, &total, &count,
+                                         migration, migration ? plan[i].mux : NULL);
+      i++;
     }
+  }
+  if (migration > 0) {
+    if ((size_t)total == nplan) {
+      for (i = 0; i < nplan; i++) {
+        if (!plan[i].replacement) continue;
+        free(plan[i].mux->mm_iptv_cuid);
+        plan[i].mux->mm_iptv_cuid = plan[i].replacement;
+        plan[i].replacement = NULL;
+        idnode_changed(&plan[i].mux->mm_id);
+      }
+    } else {
+      tvherror(LS_IPTV, "R11 incomplete import; obsolete mux removal inhibited");
+      ret = -1;
+    }
+    for (i = 0; i < nplan; i++)
+      free(plan[i].replacement);
+    free(plan);
   }
   htsmsg_destroy(m);
   if (total == 0)
