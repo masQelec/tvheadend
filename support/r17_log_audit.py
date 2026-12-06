@@ -23,6 +23,54 @@ REQUIRED = {
 MARKER = re.compile(r"R17TEST[A-Za-z0-9]{12,}")
 
 
+def hex_rows(data):
+    """Recover consecutive Tvheadend 16-byte dump rows, without prefixes.
+
+    tvhlog_hexdump emits 48 columns of hex followed by 16 ASCII columns.
+    A non-dump line terminates a run; never join unrelated diagnostics.
+    """
+    row = re.compile(rb"(?<![0-9A-Fa-f])((?:[0-9A-Fa-f]{2} ){1,16})"
+                     rb"((?: {3}){0,15})(.{0,16})$")
+    run = bytearray()
+    for line in data.splitlines():
+        match = row.search(line)
+        if match and len(match[1]) + len(match[2]) == 48:
+            run.extend(bytes.fromhex(match[1].decode("ascii")))
+            if match[2]:
+                yield bytes(run)
+                run.clear()
+        elif run:
+            yield bytes(run)
+            run.clear()
+    if run:
+        yield bytes(run)
+
+
+def marker_present(marker, data):
+    needle = marker.lower().encode("ascii")
+    # Inspect literal text, percent-encoded ASCII, and complete base64
+    # tokens (including Basic authentication with username prefixes).
+    from urllib.parse import unquote_to_bytes
+    variants = [data, unquote_to_bytes(data)]
+    variants.extend(hex_rows(data))
+    for raw in variants:
+        if needle in raw.lower():
+            return True
+        if marker.encode("ascii").hex().encode() in raw.lower():
+            return True
+        for token in re.findall(rb"[A-Za-z0-9+/_-]{16,}={0,2}", raw):
+            try:
+                decoded = base64.b64decode(
+                    token + b"=" * (-len(token) % 4),
+                    altchars=b"-_", validate=True
+                )
+            except (ValueError, binascii.Error):
+                continue
+            if needle in decoded.lower():
+                return True
+    return False
+
+
 def audit(manifest, directory):
     if not isinstance(manifest, dict) or set(manifest) != REQUIRED:
         raise ValueError("manifest must cover all eight scenarios")
@@ -45,26 +93,7 @@ def audit(manifest, directory):
         if any(not isinstance(x, str) or not x.strip() for x in evidence):
             raise ValueError("invalid diagnostic evidence")
         data = (directory / (name + ".log")).read_bytes()
-        lower = data.lower()
-        # Also scan decoded Basic/base64 tokens and contiguous hex dumps.
-        # Decode complete candidate tokens rather than encoding the marker
-        # alone: Basic credentials prepend a username and colon.
-        decoded = []
-        for token in re.findall(rb"[A-Za-z0-9+/_-]{16,}={0,2}", data):
-            try:
-                decoded.append(base64.b64decode(
-                    token + b"=" * (-len(token) % 4),
-                    altchars=b"-_", validate=True
-                ).lower())
-            except (ValueError, binascii.Error):
-                pass
-        compact = re.sub(rb"[^0-9a-f]", b"", lower)
-        leaks = sum(
-            marker.lower().encode() in lower
-            or marker.encode().hex().encode() in compact
-            or any(marker.lower().encode() in item for item in decoded)
-            for marker in markers
-        )
+        leaks = sum(marker_present(marker, data) for marker in markers)
         missing = sum(x.encode() not in data for x in evidence)
         passed = bool(data) and not leaks and not missing
         failures += not passed
