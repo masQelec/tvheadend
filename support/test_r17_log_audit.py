@@ -95,6 +95,17 @@ class AuditTests(unittest.TestCase):
         (self.root / (name + ".log")).write_text("safe event\n" + marker)
         self.assertEqual(self.run_audit(), 1)
 
+    def test_cross_scenario_leak(self):
+        marker = self.manifest["http_request"]["markers"][0]
+        (self.root / "libav_http.log").write_text("safe event\n" + marker)
+        self.assertEqual(self.run_audit(), 1)
+
+    def test_cross_scenario_encoded_leak(self):
+        marker = self.manifest["hls_uri"]["markers"][0]
+        token = base64.b64encode(("user:" + marker).encode())
+        (self.root / "htsp_api.log").write_bytes(b"safe event\n" + dump(token))
+        self.assertEqual(self.run_audit(), 1)
+
     def test_missing_evidence(self):
         (self.root / "http_request.log").write_text("other event\n")
         self.assertEqual(self.run_audit(), 1)
