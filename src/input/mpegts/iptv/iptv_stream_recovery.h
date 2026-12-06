@@ -101,6 +101,10 @@ iptv_recovery_supported(const iptv_program_map_t *m)
       case 0x0f: case 0x11: /* AAC */
       case 0x10: case 0x1b: case 0x24: /* MPEG4, AVC, HEVC */
         break;
+      case 0x06: /* Explicitly identified DVB private audio */
+        if (m->private_audio[pid] != 0x6a && m->private_audio[pid] != 0x7a)
+          return 0;
+        break;
       default:
         return 0;
     }
@@ -115,7 +119,8 @@ iptv_recovery_same_map(const iptv_program_map_t *a,
   return a->valid && b->valid && a->program == b->program &&
     a->pmt_pid == b->pmt_pid && a->pcr_pid == b->pcr_pid &&
     !memcmp(a->elementary, b->elementary, sizeof(a->elementary)) &&
-    !memcmp(a->stream_type, b->stream_type, sizeof(a->stream_type));
+    !memcmp(a->stream_type, b->stream_type, sizeof(a->stream_type)) &&
+    !memcmp(a->private_audio, b->private_audio, sizeof(a->private_audio));
 }
 
 /* Return 1 when a complete supported PMT is available, -1 for a
