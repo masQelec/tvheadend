@@ -153,7 +153,7 @@ http_port( http_client_t *hc, const char *scheme, int port )
     else if (scheme && strcmp(scheme, "rtsp") == 0)
       port = 554;
     else {
-      tvherror(LS_HTTPC, "%04X: Unknown scheme '%s'", shortid(hc), scheme ? scheme : "");
+      tvherror(LS_HTTPC, "%04X: unknown protocol scheme", shortid(hc));
       return -EINVAL;
     }
   }
@@ -683,10 +683,9 @@ error:
   body = malloc(body_size);
   htsbuf_read(&q, body, body_size);
 
-  if (tvhtrace_enabled()) {
-    tvhtrace(LS_HTTPC, "%04X: sending %s cmd", shortid(hc), http_ver2str(hc->hc_version));
-    tvhlog_hexdump(LS_HTTPC, body, body_size);
-  }
+  /* Serialized requests contain URL paths, authentication and cookies. */
+  tvhtrace(LS_HTTPC, "%04X: sending %s cmd (%zu bytes)",
+           shortid(hc), http_ver2str(hc->hc_version), (size_t)body_size);
 
   wcmd->wbuf  = body;
   wcmd->wsize = body_size;
@@ -1091,9 +1090,7 @@ header:
   p = strtok_r(hc->hc_rbuf, "\r\n", &saveptr);
   if (p == NULL)
     return http_client_flush(hc, -EINVAL);
-  tvhtrace(LS_HTTPC, "%04X: %s answer '%s' (rcseq: %d)",
-           shortid(hc), http_ver2str(hc->hc_version), p, hc->hc_rcseq);
-  tvhlog_hexdump(LS_HTTPC, hc->hc_rbuf, hc->hc_hsize);
+  /* Do not dump response headers: Location and Set-Cookie can contain secrets. */
   if (http_tokenize(p, argv, 3, -1) != 3)
     return http_client_flush(hc, -EINVAL);
   if ((ver = http_str2ver(argv[0])) < 0)
@@ -1107,6 +1104,8 @@ header:
   }
   if ((hc->hc_code = atoi(argv[1])) < 200)
     return http_client_flush(hc, -EINVAL);
+  tvhtrace(LS_HTTPC, "%04X: %s response %d (rcseq: %d)",
+           shortid(hc), http_ver2str(hc->hc_version), hc->hc_code, hc->hc_rcseq);
   while ((p = strtok_r(NULL, "\r\n", &saveptr)) != NULL) {
     res = http_client_parse_arg(&hc->hc_args, p);
     if (res < 0)
@@ -1335,7 +1334,7 @@ http_client_simple_reconnect ( http_client_t *hc, const url_t *u,
   if (tvh_str_default(u->scheme, NULL) == NULL ||
       tvh_str_default(u->host, NULL) == NULL ||
       u->port < 0) {
-    tvherror(LS_HTTPC, "Invalid url '%s'", u->raw);
+    tvherror(LS_HTTPC, "%04X: invalid URL", shortid(hc));
     return -EINVAL;
   }
   if (strcmp(u->scheme, hc->hc_scheme) ||
@@ -1399,8 +1398,7 @@ http_client_redirected ( http_client_t *hc )
 
   urlinit(&u);
   if (urlparse(location2 ? location2 : location, &u)) {
-    tvherror(LS_HTTPC, "%04X: redirection - cannot parse url '%s'",
-             shortid(hc), location2 ? location2 : location);
+    tvherror(LS_HTTPC, "%04X: redirection - invalid URL", shortid(hc));
     free(location);
     return -EIO;
   }
