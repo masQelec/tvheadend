@@ -381,8 +381,10 @@ iptv_http_header ( http_client_t *hc )
    * allocating the recovery state. Known HLS never enters this path. */
   hp->segment_buffered = hp->hls_segment_pending &&
     hc->hc_data_complete != iptv_http_complete_key &&
-    (hc->hc_chunked || (hc->hc_csize && hc->hc_csize != (size_t)-1));
-  hp->segment_expected = hc->hc_chunked ? 0 : hc->hc_csize;
+    (hp->hls_encrypted || hc->hc_chunked ||
+     (hc->hc_csize && hc->hc_csize != (size_t)-1));
+  hp->segment_expected = hc->hc_chunked || hc->hc_csize == (size_t)-1 ?
+    0 : hc->hc_csize;
   if (hp->segment_buffered && hp->segment_expected > HLS_SEGMENT_BUFFER_LIMIT) {
     tvh_mutex_unlock(&iptv_lock);
     return -EOVERFLOW;
@@ -429,6 +431,9 @@ iptv_http_data
     return 0;
   }
   if (hc->hc_data_complete == iptv_http_complete_key) {
+    if (hp->key_sbuf.sb_ptr > AES_BLOCK_SIZE ||
+        len > AES_BLOCK_SIZE - hp->key_sbuf.sb_ptr)
+      return -EINVAL;
     sbuf_append(&hp->key_sbuf, buf, len);
     return 0;
   }
@@ -534,67 +539,68 @@ iptv_http_reconnect ( http_client_t *hc, const char *url )
   return r < 0 ? r : 0;
 }
 
-/*
- * Return the index of the last occurrence of character `x` in string `s`
- */
-static
-int last_index_of(const char *s, char x) {
-  int i;
-  int len = strlen(s);
-  assert(s != NULL);
-  for (i = len - 1; i >= 0; i--) {
-    if (s[i] == x) {
-      return i;
+/* Resolve key references against the media playlist, not the segment.
+ * URI parser is optional in embedded builds; keep this resolver independent.
+ * Explicit schemes are left intact for the HTTP-only reconnect gate. */
+static char *
+iptv_http_key_url(const char *base, const char *ref)
+{
+  const char *authority, *path, *end, *slash, *p;
+  size_t prefix, n;
+  char *out;
+  if (!base || !ref || !*ref || strpbrk(ref, "\r\n"))
+    return NULL;
+  p = ref + strcspn(ref, ":/?#");
+  if (*p == ':')
+    return strdup(ref);
+  authority = strstr(base, "://");
+  if (!authority)
+    return NULL;
+  path = authority + 3 + strcspn(authority + 3, "/?#");
+  if (ref[0] == '/' && ref[1] == '/') {
+    prefix = authority - base + 1;
+  } else if (ref[0] == '/') {
+    prefix = path - base;
+  } else if (ref[0] == '?') {
+    prefix = strcspn(base, "?#");
+  } else {
+    end = base + strcspn(base, "?#");
+    slash = end;
+    while (slash > path && slash[-1] != '/')
+      slash--;
+    if (slash == path) {
+      prefix = path - base;
+      n = strlen(ref);
+      out = malloc(prefix + n + 2);
+      if (out) {
+        memcpy(out, base, prefix);
+        out[prefix] = '/';
+        memcpy(out + prefix + 1, ref, n + 1);
+      }
+      return out;
+    }
+    prefix = slash - base;
+    while (!strncmp(ref, "./", 2) || !strncmp(ref, "../", 3)) {
+      if (ref[1] == '.') {
+        if (prefix > (size_t)(path - base + 1)) {
+          prefix--;
+          while (prefix > (size_t)(path - base + 1) &&
+                 base[prefix - 1] != '/')
+            prefix--;
+        }
+        ref += 3;
+      } else {
+        ref += 2;
+      }
     }
   }
-  return -1; // x not found
-}
-
-/*
- * Allocates a string with the absolute URL obtained by merging the absolute base and the relative URLs
- */
-static char * merge_absolute_and_relative_urls(const char * absolute_url, const char * relative_url) {
-  size_t absoute_key_url_len, last_slash_pos;
-  char * absolute_key_url;
-  const unsigned int max_levels = 100;
-  int i;
-
-  // allocate enough memory to contain `s` + `url` + \0
-  absoute_key_url_len = strlen(absolute_url) + strlen(relative_url) + 1;
-  absolute_key_url = (char*)malloc(absoute_key_url_len);
-  memset(absolute_key_url, 0, absoute_key_url_len);
-
-  // copy the url up to the last /
-  // http://test/ab/cd becomes http://test/ab/
-  last_slash_pos = last_index_of(absolute_url, '/');
-  assert(last_slash_pos < absoute_key_url_len);
-  assert(last_slash_pos > 0);
-  memcpy(absolute_key_url, absolute_url, last_slash_pos+1);
-
-  for (i = 0; i < max_levels && (strncmp(relative_url, "../", strlen("../")) == 0); i++) {
-    // skip `../` in relative_url
-    relative_url = relative_url + 3;
-
-    // replace the last / with \0
-    // http://test/ab/ becomes http://test/ab
-    last_slash_pos = last_index_of(absolute_key_url, '/');
-    assert(last_slash_pos < absoute_key_url_len);
-    assert(last_slash_pos > 0);
-    absolute_key_url[last_slash_pos] = 0;
-
-    // keep until the remaining /
-    // http://test/ab becomes http://test/
-    last_slash_pos = last_index_of(absolute_key_url, '/');
-    assert(last_slash_pos < absoute_key_url_len);
-    assert(last_slash_pos > 0);
-    absolute_key_url[last_slash_pos+1] = 0;
+  n = strlen(ref);
+  out = malloc(prefix + n + 1);
+  if (out) {
+    memcpy(out, base, prefix);
+    memcpy(out + prefix, ref, n + 1);
   }
-
-  // concat `s` to the base URL
-  assert(strlen(absolute_key_url) + strlen(relative_url) < absoute_key_url_len);
-  memcpy(absolute_key_url+strlen(absolute_key_url), relative_url, strlen(relative_url)+1);
-
-  return absolute_key_url;
+  return out;
 }
 
 /* A framed HLS response is committed only by the HTTP completion
@@ -616,8 +622,25 @@ iptv_http_commit_segment(http_priv_t *hp, http_client_t *hc)
     tvh_mutex_unlock(&iptv_lock);
     return -EIO;
   }
-  if (hp->hls_encrypted)
+  if (hp->hls_encrypted) {
+    unsigned pad;
     iptv_http_data_aes128(hp, seg, 0);
+    pad = seg->sb_data[len - 1];
+    if (!pad || pad > AES_BLOCK_SIZE || pad > len) {
+      tvh_mutex_unlock(&iptv_lock);
+      return -EINVAL;
+    }
+    for (size_t i = 0; i < pad; i++)
+      if (seg->sb_data[len - 1 - i] != pad) {
+        tvh_mutex_unlock(&iptv_lock);
+        return -EINVAL;
+      }
+    len -= pad;
+    if (!len) {
+      tvh_mutex_unlock(&iptv_lock);
+      return -EINVAL;
+    }
+  }
   sbuf_append(&im->mm_iptv_buffer, seg->sb_data, len);
   sbuf_free(seg);
   sbuf_init(seg);
@@ -674,6 +697,8 @@ url:
       result = -EINVAL;
       goto end;
     }
+    hp->hls_encrypted = 0;
+    hp->hls_aes128.tmp_len = 0;
     if (hp->hls_key) {
       s = htsmsg_get_str(hp->hls_key, "METHOD");
       if (s == NULL || strcmp(s, "AES-128")) {
@@ -690,7 +715,19 @@ url:
           result = -EINVAL;
           goto end;
         }
+        for (size_t i = 2; s[i]; i++)
+          if (!strchr("0123456789abcdefABCDEF", s[i])) {
+            tvherror(LS_IPTV, "HLS: invalid IV hexadecimal digit");
+            result = -EINVAL;
+            goto end;
+          }
         hex2bin(hp->hls_aes128.iv, sizeof(hp->hls_aes128.iv), s + 2);
+      } else {
+        uint64_t seq = (uint64_t)hp->hls_seq;
+        for (size_t i = 0; i < sizeof(seq); i++) {
+          hp->hls_aes128.iv[AES_BLOCK_SIZE - 1 - i] = seq & 0xff;
+          seq >>= 8;
+        }
       }
       s = htsmsg_get_str(hp->hls_key, "URI");
       if (s == NULL) {
@@ -698,12 +735,13 @@ url:
         result = -EINVAL;
         goto end;
       }
-      if (memcmp(s, "../", strlen("../")) == 0) {
-        tvhtrace(LS_IPTV, "HLS: rewriting relative key URI");
-        absolute_key_url = merge_absolute_and_relative_urls(url, s);
-        s = absolute_key_url;
-        tvhtrace(LS_IPTV, "HLS: key URI resolved");
+      absolute_key_url = iptv_http_key_url(hp->host_url ?: hp->hls_url, s);
+      if (!absolute_key_url) {
+        tvherror(LS_IPTV, "HLS: invalid key URI");
+        result = -EINVAL;
+        goto end;
       }
+      s = absolute_key_url;
       hp->hls_encrypted = 1;
       if (strcmp(hp->hls_key_url ?: "", s)) {
         free(hp->hls_key_url);
