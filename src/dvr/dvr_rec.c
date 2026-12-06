@@ -1816,6 +1816,90 @@ dvr_thread_mpegts_stats(dvr_entry_t *de, void *sm_data)
 /**
  *
  */
+/* Called from the DVR thread, outside global_lock, only during packet
+ * writes. Do not select a different storage device during rotation. */
+static int
+r21_dvr_rotate_fd(muxer_t *muxer, int oldfd, void *opaque)
+{
+  dvr_entry_t *de = opaque;
+  htsmsg_field_t *field;
+  htsmsg_t *old, *next, *info;
+  const char *name, *token, *slash;
+  char root[PATH_MAX], path[PATH_MAX], id[33], actual[33];
+  struct stat oldst, verified, newst;
+  unsigned long mount_id = 0;
+  size_t len, count = 0;
+  int run = 1, rootfd = -1, checkfd = -1, fd = -1, n, result = -1;
+  (void)muxer;
+  if (!dvr_thread_global_lock(de, &run))
+    return -1;
+  HTSMSG_FOREACH(field, de->de_files) count++;
+  if (count >= 128) goto done;
+  field = htsmsg_field_last(de->de_files);
+  old = field ? htsmsg_field_get_map(field) : NULL;
+  name = old ? htsmsg_get_str(old, "filename") : NULL;
+  token = old ? htsmsg_get_str(old, "g3bd_usb_volume_id") : NULL;
+  if (!name || strncmp(name, "/var/media/", 11) ||
+      !token || strlen(token) != 32 || fstat(oldfd, &oldst))
+    goto done;
+  memcpy(id, token, sizeof(id));
+  slash = strchr(name + 11, '/');
+  if (!slash || !slash[1]) goto done;
+  len = slash - name;
+  if (len >= sizeof(root)) goto done;
+  memcpy(root, name, len);
+  root[len] = 0;
+  if (dvr_usb_storage_check_mount_identity(root, &mount_id) != 1)
+    goto done;
+  rootfd = dvr_usb_secure_open_root(root);
+  if (rootfd < 0 || !dvr_usb_secure_root_matches_id(rootfd, mount_id) ||
+      !dvr_usb_secure_root_matches_id(oldfd, mount_id) ||
+      !dvr_usb_secure_root_is_current(rootfd, root) ||
+      dvr_usb_secure_recording_verify_at(rootfd, slash+1, id, &checkfd) ||
+      fstat(checkfd, &verified) || oldst.st_dev != verified.st_dev ||
+      oldst.st_ino != verified.st_ino)
+    goto done;
+  for (n = 1; n <= 128; n++) {
+    char uuid[UUID_HEX_SIZE];
+    const char *base = strrchr(name, '/');
+    int k = snprintf(path, sizeof(path), "%.*s/r21-%s-%03d.ts",
+                     (int)(base-name), name,
+                     idnode_uuid_as_str(&de->de_id, uuid), n);
+    if (k < 0 || (size_t)k >= sizeof(path)) goto done;
+    fd = dvr_usb_secure_open_at(rootfd, path+len+1,
+           de->de_config->dvr_muxcnf.m_directory_permissions,
+           de->de_config->dvr_muxcnf.m_file_permissions);
+    if (fd >= 0) break;
+    if (errno != EEXIST) goto done;
+  }
+  if (fd < 0 || fstat(fd, &newst) || newst.st_dev != oldst.st_dev ||
+      !dvr_usb_secure_root_matches_id(rootfd, mount_id) ||
+      !dvr_usb_secure_root_is_current(rootfd, root) ||
+      dvr_usb_secure_volume_token_read(rootfd, actual) || strcmp(id, actual))
+    goto done;
+  info = htsmsg_get_list(old, "info");
+  dvr_rec_register_filename(de, path);
+  field = htsmsg_field_last(de->de_files);
+  next = htsmsg_field_get_map(field);
+  htsmsg_add_str(next, "g3bd_usb_volume_id", id);
+  htsmsg_set_s64(next, "start", gclk());
+  if (info) htsmsg_set_msg(next, "info", htsmsg_copy(info));
+  htsmsg_set_s64(old, "stop", gclk());
+  htsmsg_set_s64(old, "size", oldst.st_size);
+  htsmsg_delete_field(old, "g3bd_file_open");
+  dvr_vfs_refresh_entry(de);
+  dvr_entry_changed(de);
+  htsp_dvr_entry_update(de);
+  result = fd;
+  fd = -1;
+done:
+  if (fd >= 0) close(fd);
+  if (checkfd >= 0) close(checkfd);
+  if (rootfd >= 0) close(rootfd);
+  dvr_thread_global_unlock(de);
+  return result;
+}
+
 static int
 dvr_thread_rec_start(dvr_entry_t **_de, streaming_start_t *ss,
                      int *run, int *started, int64_t *dts_offset,
@@ -1861,6 +1945,14 @@ dvr_thread_rec_start(dvr_entry_t **_de, streaming_start_t *ss,
     if(code == 0) {
       ret = 1;
       *started = 1;
+      if (prch->prch_muxer->m_config.m_type == MC_PASS) {
+        htsmsg_field_t *last = htsmsg_field_last(de->de_files);
+        htsmsg_t *file = last ? htsmsg_field_get_map(last) : NULL;
+        if (file && htsmsg_get_str(file, "g3bd_usb_volume_id")) {
+          prch->prch_muxer->m_rotate_fd = r21_dvr_rotate_fd;
+          prch->prch_muxer->m_rotate_opaque = de;
+        }
+      }
     } else {
       /* dvr_stop_recording() would join this very thread */
       dvr_stop_recording_deferred(de, code == SM_CODE_NO_SPACE ? SM_CODE_NO_SPACE : SM_CODE_INVALID_TARGET);
@@ -2393,6 +2485,7 @@ dvr_thread_epilog(dvr_entry_t *de, const char *dvr_postproc)
    */
   {
     muxer_t *muxer = prch->prch_muxer;
+    muxer->m_rotate_fd = NULL;
     int close_rc = muxer_close(muxer);
     int write_errors = muxer->m_errors;
 

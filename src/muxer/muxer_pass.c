@@ -29,6 +29,7 @@
 #include "input/mpegts/dvb.h"
 #include "muxer_pass.h"
 #include "spawn.h"
+#include "dvr/r21_fat32.h"
 
 #define PASS_PID_COUNT 8192
 #define PASS_START_LIMIT (188 * 12000)
@@ -42,6 +43,8 @@ typedef struct pass_muxer {
 
   /* File descriptor stuff */
   off_t pm_off;
+  uint64_t pm_rotation_limit;
+  int pm_rotation_checked;
   int   pm_fd;
   int   pm_ofd;
   int   pm_seekable;
@@ -1017,7 +1020,7 @@ pass_muxer_open_file(muxer_t *m, const char *filename)
  * Write data to the file descriptor
  */
 static void
-pass_muxer_write(muxer_t *m, const void *data, size_t size)
+pass_muxer_write_chunk(muxer_t *m, const void *data, size_t size)
 {
   pass_muxer_t *pm = (pass_muxer_t*)m;
   int ret;
@@ -1053,6 +1056,53 @@ pass_muxer_write(muxer_t *m, const void *data, size_t size)
   }
 }
 
+
+/* Keep the transport stream intact across filesystem boundaries. */
+static void
+pass_muxer_write(muxer_t *m, const void *data, size_t size)
+{
+  pass_muxer_t *pm = (pass_muxer_t *)m;
+  const uint8_t *bytes = data;
+  size_t chunk;
+  if (!m->m_rotate_fd || !pm->pm_seekable ||
+      pm->pm_fd != pm->pm_ofd || pm->pm_spawn_pid > 0) {
+    pass_muxer_write_chunk(m, data, size);
+    return;
+  }
+  if (!pm->pm_rotation_checked) {
+    if (r21_fat32_limit_fd(pm->pm_fd, &pm->pm_rotation_limit))
+      goto fail;
+    pm->pm_rotation_checked = 1;
+  }
+  if (!pm->pm_rotation_limit) {
+    pass_muxer_write_chunk(m, data, size);
+    return;
+  }
+  while (size && !pm->pm_error) {
+    if (pm->pm_off < 0 ||
+        r21_fat32_chunk(pm->pm_off, size, pm->pm_rotation_limit, &chunk))
+      goto fail;
+    if (!chunk) {
+      int oldfd = pm->pm_fd;
+      int next;
+      if (fsync(oldfd)) goto fail;
+      next = m->m_rotate_fd(m, oldfd, m->m_rotate_opaque);
+      if (next < 0) goto fail;
+      pm->pm_fd = pm->pm_ofd = next;
+      pm->pm_off = 0;
+      if (close(oldfd)) goto fail;
+      continue;
+    }
+    pass_muxer_write_chunk(m, bytes, chunk);
+    bytes += chunk;
+    size -= chunk;
+  }
+  return;
+fail:
+  pm->pm_error = errno ? errno : EIO;
+  m->m_errors++;
+  tvherror(LS_PASS, "FAT recording segment rotation failed");
+}
 
 /**
  * Write TS packets to the file descriptor
