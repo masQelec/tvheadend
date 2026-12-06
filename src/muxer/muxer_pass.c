@@ -29,7 +29,7 @@
 #include "input/mpegts/dvb.h"
 #include "muxer_pass.h"
 #include "spawn.h"
-#include "dvr/r21_fat32.h"
+#include "dvr/dvr_fat32.h"
 
 #define PASS_PID_COUNT 8192
 #define PASS_START_LIMIT (188 * 12000)
@@ -1070,7 +1070,7 @@ pass_muxer_write(muxer_t *m, const void *data, size_t size)
     return;
   }
   if (!pm->pm_rotation_checked) {
-    if (r21_fat32_limit_fd(pm->pm_fd, &pm->pm_rotation_limit))
+    if (dvr_fat32_limit_fd(pm->pm_fd, &pm->pm_rotation_limit))
       goto fail;
     pm->pm_rotation_checked = 1;
   }
@@ -1080,7 +1080,7 @@ pass_muxer_write(muxer_t *m, const void *data, size_t size)
   }
   while (size && !pm->pm_error) {
     if (pm->pm_off < 0 ||
-        r21_fat32_chunk(pm->pm_off, size, pm->pm_rotation_limit, &chunk))
+        dvr_fat32_chunk(pm->pm_off, size, pm->pm_rotation_limit, &chunk))
       goto fail;
     if (!chunk) {
       int oldfd = pm->pm_fd;

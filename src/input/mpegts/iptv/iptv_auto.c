@@ -815,7 +815,7 @@ g3an_preflight(iptv_network_t *in, htsmsg_t *items)
 }
 
 /*
- * R11: a regenerated external CUID is not a new internal mux identity.
+ * A regenerated external CUID is not a new internal mux identity.
  * Only enter migration mode on a proven exact-URL/CUID conflict.
  * Plan the complete one-to-one mapping and allocate every replacement
  * before changing any existing mux. No URL/credential logging.
@@ -826,7 +826,7 @@ typedef struct {
   iptv_mux_t *mux;
   char *replacement;
   char *url;
-} r11_cuid_plan_t;
+} iptv_cuid_plan_t;
 
 static int
 iptv_auto_remove_url_args(url_t *u, const http_arg_list_t *remove_args)
@@ -848,7 +848,7 @@ iptv_auto_remove_url_args(url_t *u, const http_arg_list_t *remove_args)
 }
 
 static char *
-r11_url(const char *url, const http_arg_list_t *remove_args)
+iptv_normalize_cuid_url(const char *url, const http_arg_list_t *remove_args)
 {
   url_t u;
   char *result = NULL;
@@ -862,13 +862,13 @@ r11_url(const char *url, const http_arg_list_t *remove_args)
   return result;
 }
 
-/* R18: reject every malformed item before any mux/channel mutation.
+/* Reject every malformed item before any mux/channel mutation.
  * Use the same supported schemes and URL parsing rules as the importer.
  * This is a validation barrier, not a transaction for allocation failures.
  */
 /* Share comparison-key normalization between validation and application. */
 static int
-r18_comparison_url(url_t *u, url_t *u2,
+iptv_comparison_url(url_t *u, url_t *u2,
                    const http_arg_list_t *ignore_args, int ignore_path)
 {
   http_arg_list_t args;
@@ -904,7 +904,7 @@ r18_comparison_url(url_t *u, url_t *u2,
 }
 
 static int
-r18_validate_items(iptv_network_t *in, htsmsg_t *items,
+iptv_validate_playlist_items(iptv_network_t *in, htsmsg_t *items,
                    const http_arg_list_t *remove_args,
                    const http_arg_list_t *ignore_args, int ignore_path)
 {
@@ -952,7 +952,7 @@ r18_validate_items(iptv_network_t *in, htsmsg_t *items,
         bad = iptv_auto_remove_url_args(&u, remove_args);
         if (!bad) key = u.raw;
       }
-      if (!bad) bad = r18_comparison_url(&u, &u2, ignore_args, ignore_path);
+      if (!bad) bad = iptv_comparison_url(&u, &u2, ignore_args, ignore_path);
       if (!bad && u2.raw) key = u2.raw;
       if (!bad && key) keys[i] = strdup(key);
       if (u.raw != u2.raw) urlreset(&u2);
@@ -985,17 +985,17 @@ done:
 }
 
 static int
-r11_reconcile_cuids(iptv_network_t *in, htsmsg_t *items,
+iptv_reconcile_cuids(iptv_network_t *in, htsmsg_t *items,
                     const http_arg_list_t *remove_args,
                     const http_arg_list_t *ignore_args, int ignore_path,
-                    r11_cuid_plan_t **out_plan, size_t *out_count)
+                    iptv_cuid_plan_t **out_plan, size_t *out_count)
 {
   htsmsg_field_t *f;
   htsmsg_t *item;
   mpegts_mux_t *mm;
   iptv_mux_t *im;
   const char *url, *cuid, *name, *epgid, *oldurl;
-  r11_cuid_plan_t *plan = NULL;
+  iptv_cuid_plan_t *plan = NULL;
   size_t n = 0, i, j, matched = 0, old_count = 0, changed = 0;
   int conflict = 0, rc = -1;
   const char *reason = "invalid_or_duplicate_entry";
@@ -1008,7 +1008,7 @@ r11_reconcile_cuids(iptv_network_t *in, htsmsg_t *items,
     url = htsmsg_get_str(item, "m3u-url");
     cuid = htsmsg_get_str(item, "CUID");
     if (!url || !cuid) continue;
-    normalized = r11_url(url, remove_args);
+    normalized = iptv_normalize_cuid_url(url, remove_args);
     if (!normalized) continue;
     LIST_FOREACH(mm, &in->mn_muxes, mm_network_link) {
       im = (iptv_mux_t *)mm;
@@ -1038,7 +1038,7 @@ r11_reconcile_cuids(iptv_network_t *in, htsmsg_t *items,
     url = htsmsg_get_str(item, "m3u-url");
     cuid = htsmsg_get_str(item, "CUID");
     if (!g3an_valid_cuid(cuid)) { reason = "invalid_cuid"; goto done; }
-    plan[i].url = r11_url(url, remove_args);
+    plan[i].url = iptv_normalize_cuid_url(url, remove_args);
     if (!plan[i].url) { reason = "invalid_url_or_allocation"; goto done; }
     url = plan[i].url;
     for (j = 0; j < i; j++) {
@@ -1136,7 +1136,7 @@ r11_reconcile_cuids(iptv_network_t *in, htsmsg_t *items,
   *out_plan = plan;
   *out_count = n;
   plan = NULL;
-  tvhinfo(LS_IPTV, "R11 CUID migration: matched %zu, changed %zu, new %zu, obsolete %zu",
+  tvhinfo(LS_IPTV, "CUID migration: matched %zu, changed %zu, new %zu, obsolete %zu",
           matched, changed, n - matched, old_count - matched);
   rc = 1;
 
@@ -1149,7 +1149,7 @@ done:
     free(plan);
   }
   if (rc < 0)
-    tvherror(LS_IPTV, "R11 migration rejected: %s; playlist preserved", reason);
+    tvherror(LS_IPTV, "CUID migration rejected: %s; playlist preserved", reason);
   return rc;
 }
 
@@ -1255,11 +1255,11 @@ iptv_auto_network_process_m3u_item(iptv_network_t *in,
   if (u.host == NULL || u.host[0] == '\0')
     goto end;
 
-  /* Share the effective URL normalization with R11. */
+  /* Share the effective URL normalization with playlist validation. */
   if (!http_args_empty(remove_args) && !iptv_auto_remove_url_args(&u, remove_args))
     url = url2 = u.raw;
 
-  if (r18_comparison_url(&u, &u2, ignore_args, ignore_path))
+  if (iptv_comparison_url(&u, &u2, ignore_args, ignore_path))
     goto end;
   if (u2.raw) url2 = u2.raw;
 
@@ -1503,19 +1503,19 @@ iptv_auto_network_process_m3u(iptv_network_t *in, char *data,
   htsmsg_t *m, *items, *item;
   htsmsg_field_t *f;
   int ret = 0, migration = 0;
-  r11_cuid_plan_t *plan = NULL;
+  iptv_cuid_plan_t *plan = NULL;
   size_t nplan = 0, i = 0;
 
   m = parse_m3u(data, in->in_ctx_charset, host_url);
   items = m ? htsmsg_get_list(m, "items") : NULL;
   if ((m && htsmsg_get_bool_or_default(m, "incomplete-extinf", 0)) ||
-      r18_validate_items(in, items, remove_args, ignore_args, ignore_path)) {
+      iptv_validate_playlist_items(in, items, remove_args, ignore_args, ignore_path)) {
     if (m) htsmsg_destroy(m);
-    tvherror(LS_IPTV, "R18 invalid playlist item; no mux changes applied");
+    tvherror(LS_IPTV, "Invalid playlist item; no mux changes applied");
     return -1;
   }
   if (items)
-    migration = r11_reconcile_cuids(in, items, remove_args, ignore_args,
+    migration = iptv_reconcile_cuids(in, items, remove_args, ignore_args,
                                     ignore_path, &plan, &nplan);
   if (items && (migration < 0 || (!migration && g3an_preflight(in, items)))) {
     htsmsg_destroy(m);
@@ -1532,7 +1532,7 @@ iptv_auto_network_process_m3u(iptv_network_t *in, char *data,
     }
   }
   if ((size_t)total != i) {
-    tvherror(LS_IPTV, "R12 incomplete playlist import; obsolete mux removal inhibited");
+    tvherror(LS_IPTV, "Incomplete playlist import; obsolete mux removal inhibited");
     ret = -1;
   }
   if (migration > 0) {
@@ -1545,7 +1545,7 @@ iptv_auto_network_process_m3u(iptv_network_t *in, char *data,
         idnode_changed(&plan[i].mux->mm_id);
       }
     } else {
-      tvherror(LS_IPTV, "R11 incomplete import; obsolete mux removal inhibited");
+      tvherror(LS_IPTV, "Incomplete CUID import; obsolete mux removal inhibited");
       ret = -1;
     }
     for (i = 0; i < nplan; i++) {
@@ -1619,12 +1619,12 @@ iptv_auto_network_process(void *aux, const char *last_url,
       if (((iptv_mux_t *)mm)->im_delete_flag) {
         if (mm->mm_active) {
           ((iptv_mux_t *)mm)->im_delete_flag = 0;
-          tvhinfo(LS_IPTV, "R12 obsolete active mux retained until next refresh");
+          tvhinfo(LS_IPTV, "Obsolete active mux retained until next refresh");
           continue;
         }
         if (iptv_auto_mux_has_pending_dvr(mm)) {
           ((iptv_mux_t *)mm)->im_delete_flag = 0;
-          tvhinfo(LS_IPTV, "R15 obsolete mux with pending DVR retained until next refresh");
+          tvhinfo(LS_IPTV, "Obsolete mux with pending DVR retained until next refresh");
           continue;
         }
         mm->mm_delete(mm, 1);

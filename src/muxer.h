@@ -130,7 +130,7 @@ typedef struct muxer {
 			       void *);
   int         (*m_add_marker) (struct muxer *);                         /* Add a marker (or chapter) */
 
-  /* R21: optional rotation callback, invoked during DVR packet writes.
+  /* Optional rotation callback, invoked during DVR packet writes.
    * Success returns a new owned descriptor; failure leaves old FD owned.
    */
   int (*m_rotate_fd)(struct muxer *, int oldfd, void *opaque);

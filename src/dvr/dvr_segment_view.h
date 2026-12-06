@@ -1,10 +1,10 @@
-/* R21: immutable, seekable view of completed MPEG-TS segments.
+/* Immutable, seekable view of completed MPEG-TS segments.
  * The caller supplies already authorized descriptors and retains ownership.
  * No filesystem paths, allocation, or writes occur here.
  * This layer deliberately does not normalize transport timestamps or CC.
  */
-#ifndef R21_SEGMENT_VIEW_H
-#define R21_SEGMENT_VIEW_H
+#ifndef DVR_SEGMENT_VIEW_H
+#define DVR_SEGMENT_VIEW_H
 #include <errno.h>
 #include <stdint.h>
 #include <stddef.h>
@@ -15,17 +15,17 @@
 typedef struct {
   int fd;
   int64_t size;
-} r21_segment_t;
+} dvr_segment_t;
 
 typedef struct {
-  const r21_segment_t *segments;
+  const dvr_segment_t *segments;
   size_t count;
   int64_t size;
   int64_t position;
-} r21_segment_view_t;
+} dvr_segment_view_t;
 
 static inline int
-r21_view_init(r21_segment_view_t *view, const r21_segment_t *segments,
+dvr_segment_view_init(dvr_segment_view_t *view, const dvr_segment_t *segments,
               size_t count)
 {
   size_t i;
@@ -50,7 +50,7 @@ r21_view_init(r21_segment_view_t *view, const r21_segment_t *segments,
 }
 
 static inline int64_t
-r21_view_seek(r21_segment_view_t *view, int64_t off, int whence)
+dvr_segment_view_seek(dvr_segment_view_t *view, int64_t off, int whence)
 {
   int64_t base;
   switch (whence) {
@@ -73,7 +73,7 @@ r21_view_seek(r21_segment_view_t *view, int64_t off, int whence)
  * does not advance the logical cursor. Bytes copied on error are invalid.
  */
 static inline ssize_t
-r21_view_read(r21_segment_view_t *view, void *buffer, size_t count)
+dvr_segment_view_read(dvr_segment_view_t *view, void *buffer, size_t count)
 {
   size_t i, done = 0;
   int64_t offset = view->position;
@@ -85,7 +85,7 @@ r21_view_read(r21_segment_view_t *view, void *buffer, size_t count)
   if (!count || offset >= view->size)
     return 0;
   for (i = 0; i < view->count && done < count; i++) {
-    const r21_segment_t *segment = &view->segments[i];
+    const dvr_segment_t *segment = &view->segments[i];
     if (offset >= segment->size) {
       offset -= segment->size;
       continue;

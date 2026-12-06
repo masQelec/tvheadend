@@ -1,32 +1,32 @@
-/* R21: deterministic MPEG-TS boundary counter adjustment.
+/* Deterministic MPEG-TS boundary counter adjustment.
  * A constant offset per PID preserves within-segment discontinuities.
  * Clock and payload bytes are untouched. Not a timestamp repair.
  */
-#ifndef R21_TS_CC_H
-#define R21_TS_CC_H
+#ifndef DVR_TS_CC_H
+#define DVR_TS_CC_H
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
 #include <errno.h>
 
-#define R21_TS_SIZE 188
-#define R21_PID_COUNT 8192
+#define DVR_TS_SIZE 188
+#define DVR_TS_PID_COUNT 8192
 typedef struct {
-  uint8_t last[R21_PID_COUNT];
-  uint8_t known[R21_PID_COUNT];
-  uint8_t offset[R21_PID_COUNT];
-  uint8_t seen[R21_PID_COUNT];
-} r21_ts_cc_t;
+  uint8_t last[DVR_TS_PID_COUNT];
+  uint8_t known[DVR_TS_PID_COUNT];
+  uint8_t offset[DVR_TS_PID_COUNT];
+  uint8_t seen[DVR_TS_PID_COUNT];
+} dvr_ts_cc_t;
 
 static inline void
-r21_ts_cc_begin(r21_ts_cc_t *state)
+dvr_ts_cc_begin(dvr_ts_cc_t *state)
 {
   memset(state->seen, 0, sizeof(state->seen));
   memset(state->offset, 0, sizeof(state->offset));
 }
 
 static inline int
-r21_ts_cc_packet(r21_ts_cc_t *state, const uint8_t *p)
+dvr_ts_cc_packet(dvr_ts_cc_t *state, const uint8_t *p)
 {
   unsigned pid, afc, cc;
   if (p[0] != 0x47) goto invalid;
@@ -55,7 +55,7 @@ invalid:
  * 'header' is the four-byte TS header. Caller validates packet alignment.
  */
 static inline void
-r21_ts_cc_apply(const uint8_t offsets[R21_PID_COUNT], uint8_t header[4])
+dvr_ts_cc_apply(const uint8_t offsets[DVR_TS_PID_COUNT], uint8_t header[4])
 {
   unsigned pid = ((header[1] & 31U) << 8) | header[2];
   if (pid != 8191)

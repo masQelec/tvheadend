@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""R17 log privacy audit. Run against isolated synthetic-credential fixtures.
+"""Credential log privacy audit. Run against isolated synthetic-credential fixtures.
 
 The manifest is a JSON object mapping scenario names to objects with:
   markers: nonempty list of unique synthetic ASCII alphanumeric secrets
@@ -20,7 +20,7 @@ REQUIRED = {
     "iptv_invalid_url", "hls_uri", "http_request", "http_response",
     "http_auth", "http_redirect", "libav_http", "htsp_api",
 }
-MARKER = re.compile(r"R17TEST[A-Za-z0-9]{12,}")
+MARKER = re.compile(r"PRIVACYTEST[A-Za-z0-9]{12,}")
 
 
 def hex_rows(data):
@@ -115,9 +115,9 @@ def main():
     try:
         failures = audit(json.loads(args.manifest.read_text()), args.log_directory)
     except (OSError, ValueError, KeyError, TypeError):
-        print("R17_LOG_AUDIT=INVALID_INPUT", file=sys.stderr)
+        print("CREDENTIAL_LOG_AUDIT=INVALID_INPUT", file=sys.stderr)
         return 2
-    print("R17_LOG_AUDIT=" + ("FAIL" if failures else "PASS"))
+    print("CREDENTIAL_LOG_AUDIT=" + ("FAIL" if failures else "PASS"))
     return int(bool(failures))
 
 

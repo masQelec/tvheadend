@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Synthetic HTTP provider for R17. Use ONLY on an isolated test network.
+"""Synthetic HTTP provider for credential privacy tests. Use ONLY on an isolated test network.
 
 Creates a private manifest and records provider-side request evidence without
 printing credentials. No requests to external hosts are made. This is the
@@ -17,7 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-from r17_log_audit import REQUIRED
+from credential_log_audit import REQUIRED
 
 EVIDENCE = {
     "iptv_invalid_url": ["unsupported input scheme"],
@@ -34,7 +34,7 @@ EVIDENCE = {
 def make_manifest():
     return {
         name: {
-            "markers": ["R17TEST" + secrets.token_hex(16) for _ in range(3)],
+            "markers": ["PRIVACYTEST" + secrets.token_hex(16) for _ in range(3)],
             "evidence": EVIDENCE[name],
         }
         for name in sorted(REQUIRED)
@@ -109,7 +109,7 @@ def main():
                 expected = (marker(route, 1) + ":" + marker(route, 2)).encode()
                 if not hmac.compare_digest(basic, expected):
                     self.respond(401, b"authentication required", extra=[
-                        ("WWW-Authenticate", 'Basic realm="R17 fixture"')
+                        ("WWW-Authenticate", 'Basic realm="Privacy test fixture"')
                     ])
                     return
             if route == "hls_uri" and path.endswith(".m3u8"):

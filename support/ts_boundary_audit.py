@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only MPEG-TS boundary audit for R21. No media is modified."""
+"""Read-only MPEG-TS boundary audit for recording segments. No media is modified."""
 import argparse
 import collections
 import json

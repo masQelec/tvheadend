@@ -1,41 +1,41 @@
-/* R21: immutable TS view with deterministic CC correction at arbitrary
+/* Immutable TS view with deterministic CC correction at arbitrary
  * byte offsets. Index construction scans the source once; callers must
  * perform it outside the global lock and not on a growing recording.
  */
-#ifndef R21_TS_VIEW_H
-#define R21_TS_VIEW_H
-#include "r21_segment_view.h"
-#include "r21_ts_cc.h"
+#ifndef DVR_TS_VIEW_H
+#define DVR_TS_VIEW_H
+#include "dvr_segment_view.h"
+#include "dvr_ts_cc.h"
 #include <stdlib.h>
 
 static inline int
-r21_ts_index(const r21_segment_t *segments, size_t count, uint8_t *offsets)
+dvr_ts_index(const dvr_segment_t *segments, size_t count, uint8_t *offsets)
 {
-  if (!segments || !count || !offsets || count > SIZE_MAX / R21_PID_COUNT) {
+  if (!segments || !count || !offsets || count > SIZE_MAX / DVR_TS_PID_COUNT) {
     errno = EINVAL;
     return -1;
   }
-  r21_ts_cc_t *state = calloc(1, sizeof(*state));
+  dvr_ts_cc_t *state = calloc(1, sizeof(*state));
   uint8_t *buf = malloc(188 * 512);
   size_t i;
   int rc = -1;
   if (!state || !buf) goto done;
   for (i = 0; i < count; i++) {
     int64_t pos = 0;
-    r21_segment_view_t single;
+    dvr_segment_view_t single;
     if (segments[i].size % 188 ||
-        r21_view_init(&single, segments + i, 1)) goto done;
-    r21_ts_cc_begin(state);
+        dvr_segment_view_init(&single, segments + i, 1)) goto done;
+    dvr_ts_cc_begin(state);
     while (pos < single.size) {
       size_t n = single.size - pos > 188 * 512 ?
                  188 * 512 : (size_t)(single.size - pos);
       size_t j;
-      if (r21_view_read(&single, buf, n) != (ssize_t)n) goto done;
+      if (dvr_segment_view_read(&single, buf, n) != (ssize_t)n) goto done;
       for (j = 0; j < n; j += 188)
-        if (r21_ts_cc_packet(state, buf + j)) goto done;
+        if (dvr_ts_cc_packet(state, buf + j)) goto done;
       pos += n;
     }
-    memcpy(offsets + i * R21_PID_COUNT, state->offset, R21_PID_COUNT);
+    memcpy(offsets + i * DVR_TS_PID_COUNT, state->offset, DVR_TS_PID_COUNT);
   }
   rc = 0;
 done:
@@ -49,13 +49,13 @@ done:
  * pread through an independent view. The cursor is committed on success.
  */
 static inline ssize_t
-r21_ts_read(r21_segment_view_t *view, const uint8_t *offsets,
+dvr_ts_read(dvr_segment_view_t *view, const uint8_t *offsets,
             void *buffer, size_t count)
 {
-  r21_segment_view_t tmp = *view;
+  dvr_segment_view_t tmp = *view;
   uint8_t *out = buffer;
   int64_t pos = tmp.position, base = 0;
-  ssize_t n = r21_view_read(&tmp, buffer, count);
+  ssize_t n = dvr_segment_view_read(&tmp, buffer, count);
   size_t i;
   if (n <= 0) return n;
   for (i = 0; i < view->count; i++) {
@@ -70,12 +70,12 @@ r21_ts_read(r21_segment_view_t *view, const uint8_t *offsets,
           if (p >= lo) {
             memcpy(header, out + (size_t)(p - pos), 4);
           } else {
-            r21_segment_view_t probe = *view;
+            dvr_segment_view_t probe = *view;
             probe.position = p;
-            if (r21_view_read(&probe, header, 4) != 4) return -1;
+            if (dvr_segment_view_read(&probe, header, 4) != 4) return -1;
           }
           if (header[0] != 0x47) { errno = EIO; return -1; }
-          r21_ts_cc_apply(offsets + i * R21_PID_COUNT, header);
+          dvr_ts_cc_apply(offsets + i * DVR_TS_PID_COUNT, header);
           out[(size_t)(p + 3 - pos)] = header[3];
         }
         if (hi - p <= 188) break;

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only R21 experiment: constant per-PID CC offset at each boundary.
+"""Read-only continuity analysis: constant per-PID CC offset at each boundary.
 
 Unlike unconditional renumbering, this preserves existing within-segment
 counter jumps, duplicate counters, and all payload/clock bytes.

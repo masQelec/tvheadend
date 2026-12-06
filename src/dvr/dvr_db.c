@@ -3633,8 +3633,9 @@ dvr_entry_class_save(idnode_t *self, char *filename, size_t fsize)
             htsmsg_add_str(c, "g3bd_usb_volume_id", usb_token);
           if (htsmsg_get_u32_or_default(e, "g3bd_file_open", 0) == 1)
             htsmsg_add_u32(c, "g3bd_file_open", 1);
-          if (htsmsg_get_u32_or_default(e, "r21_continuous", 0) == 1)
-            htsmsg_add_u32(c, "r21_continuous", 1);
+          if (htsmsg_get_u32_or_default(e, "segment_continuous",
+              htsmsg_get_u32_or_default(e, "r21_continuous", 0)) == 1)
+            htsmsg_add_u32(c, "segment_continuous", 1);
           if (info)
             htsmsg_add_msg(c, "info", htsmsg_copy(info));
           if (!htsmsg_get_s64(e, "start", &s64))

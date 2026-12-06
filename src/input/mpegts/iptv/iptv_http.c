@@ -85,12 +85,12 @@ static int iptv_http_complete_key ( http_client_t *hc );
 /* Only called after the HTTP worker has finished processing the response.
  * Ordinary HLS segment transitions/redirects return RECEIVING, not DONE.
  * Never close or rebuild the client from its own worker callback. */
-static void r19_recovery_tick(void *aux);
+static void iptv_http_recovery_tick(void *aux);
 
 /* All recovery state except cancellation is protected by iptv_lock.
  * The timer runs under global_lock, like normal mux teardown. */
 static void
-r19_schedule_retry(http_priv_t *hp, int64_t now)
+iptv_http_schedule_retry(http_priv_t *hp, int64_t now)
 {
   if (!hp->recovery_until)
     hp->recovery_until = now + sec2mono(15);
@@ -100,14 +100,14 @@ r19_schedule_retry(http_priv_t *hp, int64_t now)
 }
 
 static void
-r19_http_finished(http_client_t *hc, int result)
+iptv_http_finished(http_client_t *hc, int result)
 {
   http_priv_t *hp = hc->hc_aux;
   int code = hc->hc_code;
   tvh_mutex_lock(&iptv_lock);
   if (hp && !atomic_get(&hp->shutdown) && hp->im &&
       hp->im->mm_active && !hp->im->im_terminal_queued) {
-    tvhinfo(LS_IPTV, "R19 HTTP input ended: status=%d result=%d",
+    tvhinfo(LS_IPTV, "HTTP input ended: status=%d result=%d",
             code, result);
     if (code == HTTP_STATUS_UNAUTHORIZED || code == HTTP_STATUS_FORBIDDEN)
       iptv_input_terminal(hp->mi, hp->im, SM_CODE_NO_ACCESS);
@@ -115,7 +115,7 @@ r19_http_finished(http_client_t *hc, int result)
                                 code != 408 && code != 429))
       iptv_input_terminal(hp->mi, hp->im, SM_CODE_NO_INPUT);
     else
-      r19_schedule_retry(hp, mclk());
+      iptv_http_schedule_retry(hp, mclk());
   }
   tvh_mutex_unlock(&iptv_lock);
 }
@@ -500,7 +500,7 @@ iptv_http_data
     if (hp->recovering && delivered) {
       hp->recovering = 0;
       hp->recovery_until = 0;
-      tvhinfo(LS_IPTV, "R19 recovery data received");
+      tvhinfo(LS_IPTV, "HTTP recovery data received");
     }
     if (delivered && iptv_input_recv_packets(im, delivered) == 1)
       pause = hc->hc_pause = 1;
@@ -650,7 +650,7 @@ iptv_http_commit_segment(http_priv_t *hp, http_client_t *hc)
   if (hp->recovering) {
     hp->recovering = 0;
     hp->recovery_until = 0;
-    tvhinfo(LS_IPTV, "R19 recovery data received");
+    tvhinfo(LS_IPTV, "HTTP recovery data received");
   }
   if (iptv_input_recv_packets(im, len) == 1) {
     pause = hc->hc_pause = 1;
@@ -857,7 +857,7 @@ iptv_http_free( http_priv_t *hp )
 /* Caller holds global_lock and iptv_lock. Drop only the IPTV lock
  * when joining the HTTP worker; the timer and stop remain serialized. */
 static void
-r19_close_client(http_priv_t *hp)
+iptv_http_close_client(http_priv_t *hp)
 {
   http_client_t *hc = hp->hc;
   atomic_set(&hp->shutdown, 1);
@@ -872,7 +872,7 @@ r19_close_client(http_priv_t *hp)
 }
 
 static int
-r19_open_client(http_priv_t *hp, const url_t *u)
+iptv_http_open_client(http_priv_t *hp, const url_t *u)
 {
   http_client_t *hc;
   int r;
@@ -885,7 +885,7 @@ r19_open_client(http_priv_t *hp, const url_t *u)
   hc->hc_hdr_received    = iptv_http_header;
   hc->hc_data_received   = iptv_http_data;
   hc->hc_data_complete   = iptv_http_complete;
-  hc->hc_run_finished    = r19_http_finished;
+  hc->hc_run_finished    = iptv_http_finished;
   hc->hc_handle_location = 1;
   hc->hc_io_size         = 128*1024;
   hp->hc = hc;
@@ -893,12 +893,12 @@ r19_open_client(http_priv_t *hp, const url_t *u)
   http_client_register(hc);
   r = http_client_simple(hc, u);
   if (r < 0)
-    r19_close_client(hp);
+    iptv_http_close_client(hp);
   return r < 0 ? r : 0;
 }
 
 static void
-r19_recovery_tick(void *aux)
+iptv_http_recovery_tick(void *aux)
 {
   http_priv_t *hp = aux;
   iptv_mux_t *im = hp->im;
@@ -914,18 +914,18 @@ r19_recovery_tick(void *aux)
   if (hp->paused && !hp->recovering)
     hp->last_media = now;
   else if (!hp->recovering && now - hp->last_media >= sec2mono(15)) {
-    tvhinfo(LS_IPTV, "R19 HTTP input stalled");
-    r19_schedule_retry(hp, now);
+    tvhinfo(LS_IPTV, "HTTP input stalled");
+    iptv_http_schedule_retry(hp, now);
   }
 
   if (hp->recovering && now >= hp->recovery_until) {
-    r19_close_client(hp);
+    iptv_http_close_client(hp);
     iptv_input_terminal(hp->mi, im, SM_CODE_NO_INPUT);
     goto done;
   }
 
   if (hp->retry_at && now >= hp->retry_at) {
-    r19_close_client(hp);
+    iptv_http_close_client(hp);
     /* Discard incomplete protocol state only after the old worker exits.
      * Preserve HLS sequence progress to avoid replaying completed segments. */
     sbuf_free(&hp->m3u_sbuf);
@@ -970,14 +970,14 @@ r19_recovery_tick(void *aux)
     urlinit(&u);
     r = urlparse(im->mm_iptv_url_raw, &u);
     if (!r)
-      r = r19_open_client(hp, &u);
+      r = iptv_http_open_client(hp, &u);
     urlreset(&u);
     if (r != 0)
-      r19_schedule_retry(hp, mclk());
-    tvhinfo(LS_IPTV, "R19 HTTP recovery attempt: result=%d", r);
+      iptv_http_schedule_retry(hp, mclk());
+    tvhinfo(LS_IPTV, "HTTP recovery attempt: result=%d", r);
   }
 
-  mtimer_arm_rel(&hp->recovery_timer, r19_recovery_tick, hp, sec2mono(1));
+  mtimer_arm_rel(&hp->recovery_timer, iptv_http_recovery_tick, hp, sec2mono(1));
 done:
   tvh_mutex_unlock(&iptv_lock);
 }
@@ -1001,10 +1001,10 @@ iptv_http_start
   sbuf_init(&hp->key_sbuf);
   sbuf_init(&hp->segment_sbuf);
   iptv_input_mux_started(mi, im, 1);
-  r = r19_open_client(hp, u);
+  r = iptv_http_open_client(hp, u);
   if (r < 0)
-    r19_schedule_retry(hp, mclk());
-  mtimer_arm_rel(&hp->recovery_timer, r19_recovery_tick, hp, sec2mono(1));
+    iptv_http_schedule_retry(hp, mclk());
+  mtimer_arm_rel(&hp->recovery_timer, iptv_http_recovery_tick, hp, sec2mono(1));
   return 0;
 }
 
@@ -1020,7 +1020,7 @@ iptv_http_stop
   if (!hp)
     return;
   mtimer_disarm(&hp->recovery_timer);
-  r19_close_client(hp);
+  iptv_http_close_client(hp);
   im->im_data = NULL;
   iptv_http_free(hp);
 }
@@ -1044,7 +1044,7 @@ iptv_http_pause
 }
 
 static int
-r19_defer_input_timeout(iptv_mux_t *im)
+iptv_http_defer_input_timeout(iptv_mux_t *im)
 {
   http_priv_t *hp = im->im_data;
   return hp && (hp->recovering || (!hp->paused &&
@@ -1065,7 +1065,7 @@ iptv_http_init ( void )
       .start  = iptv_http_start,
       .stop   = iptv_http_stop,
       .pause  = iptv_http_pause,
-      .defer_input_timeout = r19_defer_input_timeout
+      .defer_input_timeout = iptv_http_defer_input_timeout
     },
     {
       .scheme  = "https",
@@ -1073,7 +1073,7 @@ iptv_http_init ( void )
       .start  = iptv_http_start,
       .stop   = iptv_http_stop,
       .pause  = iptv_http_pause,
-      .defer_input_timeout = r19_defer_input_timeout
+      .defer_input_timeout = iptv_http_defer_input_timeout
     }
   };
   iptv_handler_register(ih, 2);

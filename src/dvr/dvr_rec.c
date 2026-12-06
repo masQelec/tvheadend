@@ -1819,7 +1819,7 @@ dvr_thread_mpegts_stats(dvr_entry_t *de, void *sm_data)
 /* Called from the DVR thread, outside global_lock, only during packet
  * writes. Do not select a different storage device during rotation. */
 static int
-r21_dvr_rotate_fd(muxer_t *muxer, int oldfd, void *opaque)
+dvr_rotate_segment_fd(muxer_t *muxer, int oldfd, void *opaque)
 {
   dvr_entry_t *de = opaque;
   htsmsg_field_t *field;
@@ -1862,7 +1862,7 @@ r21_dvr_rotate_fd(muxer_t *muxer, int oldfd, void *opaque)
   for (n = 1; n <= 128; n++) {
     char uuid[UUID_HEX_SIZE];
     const char *base = strrchr(name, '/');
-    int k = snprintf(path, sizeof(path), "%.*s/r21-%s-%03d.ts",
+    int k = snprintf(path, sizeof(path), "%.*s/segment-%s-%03d.ts",
                      (int)(base-name), name,
                      idnode_uuid_as_str(&de->de_id, uuid), n);
     if (k < 0 || (size_t)k >= sizeof(path)) goto done;
@@ -1882,7 +1882,7 @@ r21_dvr_rotate_fd(muxer_t *muxer, int oldfd, void *opaque)
   field = htsmsg_field_last(de->de_files);
   next = htsmsg_field_get_map(field);
   htsmsg_add_str(next, "g3bd_usb_volume_id", id);
-  htsmsg_add_u32(next, "r21_continuous", 1);
+  htsmsg_add_u32(next, "segment_continuous", 1);
   htsmsg_set_s64(next, "start", gclk());
   if (info) htsmsg_set_msg(next, "info", htsmsg_copy(info));
   htsmsg_set_s64(old, "stop", gclk());
@@ -1893,7 +1893,7 @@ r21_dvr_rotate_fd(muxer_t *muxer, int oldfd, void *opaque)
   /* Commit the new file mapping before the writer can emit payload.
    * Keep the empty registered file on failure; never unlink by path. */
   if (idnode_save_dvr_now(&de->de_id)) {
-    tvherror(LS_DVR, "R21: unable to persist segment mapping");
+    tvherror(LS_DVR, "Unable to persist recording segment mapping");
     goto done;
   }
   result = fd;
@@ -1956,7 +1956,7 @@ dvr_thread_rec_start(dvr_entry_t **_de, streaming_start_t *ss,
         htsmsg_field_t *last = htsmsg_field_last(de->de_files);
         htsmsg_t *file = last ? htsmsg_field_get_map(last) : NULL;
         if (file && htsmsg_get_str(file, "g3bd_usb_volume_id")) {
-          prch->prch_muxer->m_rotate_fd = r21_dvr_rotate_fd;
+          prch->prch_muxer->m_rotate_fd = dvr_rotate_segment_fd;
           prch->prch_muxer->m_rotate_opaque = de;
         }
       }
