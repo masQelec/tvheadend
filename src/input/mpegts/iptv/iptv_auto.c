@@ -800,7 +800,42 @@ typedef struct {
   htsmsg_t *item;
   iptv_mux_t *mux;
   char *replacement;
+  char *url;
 } r11_cuid_plan_t;
+
+static int
+iptv_auto_remove_url_args(url_t *u, const http_arg_list_t *remove_args)
+{
+  http_arg_list_t args;
+  http_arg_t *ra1, *ra2, *ra2_next;
+  if (http_args_empty(remove_args)) return 0;
+  http_arg_init(&args);
+  http_parse_args(&args, u->query);
+  TAILQ_FOREACH(ra1, remove_args, link)
+    for (ra2 = TAILQ_FIRST(&args); ra2; ra2 = ra2_next) {
+      ra2_next = TAILQ_NEXT(ra2, link);
+      if (!strcmp(ra1->key, ra2->key)) http_arg_remove(&args, ra2);
+    }
+  free(u->query);
+  u->query = http_arg_get_query(&args);
+  http_arg_flush(&args);
+  return urlrecompose(u);
+}
+
+static char *
+r11_url(const char *url, const http_arg_list_t *remove_args)
+{
+  url_t u;
+  char *result = NULL;
+  if (!url || (strncmp(url, "http://", 7) && strncmp(url, "https://", 8)))
+    return NULL;
+  urlinit(&u);
+  if (!urlparse(url, &u) && u.host && *u.host &&
+      !iptv_auto_remove_url_args(&u, remove_args))
+    result = strdup(http_args_empty(remove_args) ? url : u.raw);
+  urlreset(&u);
+  return result;
+}
 
 static int
 r11_reconcile_cuids(iptv_network_t *in, htsmsg_t *items,
@@ -816,6 +851,8 @@ r11_reconcile_cuids(iptv_network_t *in, htsmsg_t *items,
   r11_cuid_plan_t *plan = NULL;
   size_t n = 0, i, j, matched = 0, old_count = 0, changed = 0;
   int conflict = 0, rc = -1;
+  const char *reason = "invalid_or_duplicate_entry";
+  char *normalized;
 
   HTSMSG_FOREACH(f, items) {
     item = htsmsg_field_get_map(f);
@@ -824,45 +861,47 @@ r11_reconcile_cuids(iptv_network_t *in, htsmsg_t *items,
     url = htsmsg_get_str(item, "m3u-url");
     cuid = htsmsg_get_str(item, "CUID");
     if (!url || !cuid) continue;
+    normalized = r11_url(url, remove_args);
+    if (!normalized) continue;
     LIST_FOREACH(mm, &in->mn_muxes, mm_network_link) {
       im = (iptv_mux_t *)mm;
       oldurl = im->mm_iptv_url_sane ?: (im->mm_iptv_url ?: "");
       if (im->mm_iptv_cuid && strcmp(im->mm_iptv_cuid, cuid) &&
-          !strcmp(oldurl, url))
+          !strcmp(oldurl, normalized))
         conflict = 1;
     }
+    free(normalized);
   }
   if (!conflict)
     return 0;
 
   /* Do not mix exact URL evidence with lossy URL comparison rules. */
-  if (ignore_path || !http_args_empty(remove_args) ||
-      !http_args_empty(ignore_args) || !n)
+  if (ignore_path || !http_args_empty(ignore_args) || !n) {
+    reason = "lossy_comparison_settings";
     goto done;
+  }
 
   plan = calloc(n, sizeof(*plan));
-  if (!plan) goto done;
+  if (!plan) { reason = "allocation_failure"; goto done; }
 
   i = 0;
   HTSMSG_FOREACH(f, items) {
-    url_t parsed;
     item = htsmsg_field_get_map(f);
     if (!item) continue;
     url = htsmsg_get_str(item, "m3u-url");
     cuid = htsmsg_get_str(item, "CUID");
-    if (!g3an_valid_cuid(cuid) || !url ||
-        (strncmp(url, "http://", 7) && strncmp(url, "https://", 8)))
-      goto done;
-    urlinit(&parsed);
-    if (urlparse(url, &parsed) || !parsed.host || !*parsed.host) {
-      urlreset(&parsed);
-      goto done;
+    if (!g3an_valid_cuid(cuid)) { reason = "invalid_cuid"; goto done; }
+    plan[i].url = r11_url(url, remove_args);
+    if (!plan[i].url) { reason = "invalid_url_or_allocation"; goto done; }
+    url = plan[i].url;
+    for (j = 0; j < i; j++) {
+      if (!strcmp(cuid, htsmsg_get_str(plan[j].item, "CUID"))) {
+        reason = "duplicate_cuid"; goto done;
+      }
+      if (!strcmp(url, plan[j].url)) {
+        reason = "duplicate_normalized_url"; goto done;
+      }
     }
-    urlreset(&parsed);
-    for (j = 0; j < i; j++)
-      if (!strcmp(cuid, htsmsg_get_str(plan[j].item, "CUID")) ||
-          !strcmp(url, htsmsg_get_str(plan[j].item, "m3u-url")))
-        goto done;
 
     plan[i].item = item;
     name = htsmsg_get_str(item, "m3u-name");
@@ -871,8 +910,9 @@ r11_reconcile_cuids(iptv_network_t *in, htsmsg_t *items,
       im = (iptv_mux_t *)mm;
       oldurl = im->mm_iptv_url_sane ?: (im->mm_iptv_url ?: "");
       if (strcmp(url, oldurl)) continue;
-      if (plan[i].mux || !im->mm_iptv_cuid)
-        goto done;
+      if (plan[i].mux || !im->mm_iptv_cuid) {
+        reason = "ambiguous_existing_mux"; goto done;
+      }
       /* Corroborate URL ownership, including unchanged CUIDs in this
        * migration, with a matching nonempty name or EPG identifier. */
       if (!(name && *name && im->mm_iptv_svcname &&
@@ -947,12 +987,14 @@ r11_reconcile_cuids(iptv_network_t *in, htsmsg_t *items,
 
 done:
   if (plan) {
-    for (i = 0; i < n; i++)
+    for (i = 0; i < n; i++) {
       free(plan[i].replacement);
+      free(plan[i].url);
+    }
     free(plan);
   }
   if (rc < 0)
-    tvherror(LS_IPTV, "R11 ambiguous CUID migration; playlist preserved");
+    tvherror(LS_IPTV, "R11 migration rejected: %s; playlist preserved", reason);
   return rc;
 }
 
@@ -1061,22 +1103,9 @@ iptv_auto_network_process_m3u_item(iptv_network_t *in,
   if (u.host == NULL || u.host[0] == '\0')
     goto end;
 
-  /* remove requested arguments */
-  if (!http_args_empty(remove_args)) {
-    http_arg_init(&args);
-    http_parse_args(&args, u.query);
-    TAILQ_FOREACH(ra1, remove_args, link)
-      for (ra2 = TAILQ_FIRST(&args); ra2; ra2 = ra2_next) {
-        ra2_next = TAILQ_NEXT(ra2, link);
-        if (strcmp(ra1->key, ra2->key) == 0)
-          http_arg_remove(&args, ra2);
-      }
-    free(u.query);
-    u.query = http_arg_get_query(&args);
-    http_arg_flush(&args);
-    if (!urlrecompose(&u))
-      url = url2 = u.raw;
-  }
+  /* Share the effective URL normalization with R11. */
+  if (!http_args_empty(remove_args) && !iptv_auto_remove_url_args(&u, remove_args))
+    url = url2 = u.raw;
 
   /* remove requested arguments to ignore */
   if (!http_args_empty(ignore_args) || ignore_path > 0) {
@@ -1380,8 +1409,10 @@ iptv_auto_network_process_m3u(iptv_network_t *in, char *data,
       tvherror(LS_IPTV, "R11 incomplete import; obsolete mux removal inhibited");
       ret = -1;
     }
-    for (i = 0; i < nplan; i++)
+    for (i = 0; i < nplan; i++) {
       free(plan[i].replacement);
+      free(plan[i].url);
+    }
     free(plan);
   }
   htsmsg_destroy(m);
