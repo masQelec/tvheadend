@@ -33,6 +33,9 @@
 #define PASS_PID_COUNT 8192
 #define PASS_START_LIMIT (188 * 12000)
 #define PASS_START_SECONDS 10
+/* Keep the search candidate small; grow only the loss-preserving backup.
+ * Round down to a whole transport packet. */
+#define PASS_START_BACKUP_MAX ((16U * 1024U * 1024U / 188U) * 188U)
 
 typedef struct pass_muxer {
   muxer_t;
@@ -72,6 +75,7 @@ typedef struct pass_muxer {
   int64_t pm_start_deadline;
   uint8_t *pm_start_backup;
   size_t pm_start_backup_len;
+  size_t pm_start_backup_capacity;
   int pm_start_degraded;
   uint8_t pm_start_audio[PASS_PID_COUNT / 8];
   uint8_t pm_start_audio_seen[PASS_PID_COUNT / 8];
@@ -102,7 +106,7 @@ static void
 pass_muxer_write(muxer_t *m, const void *data, size_t size);
 
 static void
-pass_muxer_start_finish(pass_muxer_t *pm, int synchronized);
+pass_muxer_start_finish(pass_muxer_t *pm, int synchronized, const char *reason);
 
 static uint16_t
 pass_muxer_map_pid(const pass_muxer_t *pm, uint16_t pid)
@@ -745,7 +749,7 @@ pass_muxer_reconfigure(muxer_t* m, const struct streaming_start *ss)
   /* Buffered packets belong to the old PID generation. Flush with
    * the old map before changing components; never reinterpret them. */
   if (pm->pm_start_wait && pm->pm_ss)
-    pass_muxer_start_finish(pm, 0);
+    pass_muxer_start_finish(pm, 0, "reconfigure");
   if (pm->pm_start_wait) {
     memset(pm->pm_start_audio, 0, sizeof(pm->pm_start_audio));
     pm->pm_start_len = 0;
@@ -847,8 +851,13 @@ pass_muxer_init(muxer_t* m, struct streaming_start *ss, const char *name)
     if (videos == 1 && supported) {
       pm->pm_start_buf = malloc(PASS_START_LIMIT);
       pm->pm_start_backup = malloc(PASS_START_LIMIT);
-      if (!pm->pm_start_buf || !pm->pm_start_backup)
+      if (!pm->pm_start_buf || !pm->pm_start_backup) {
+        free(pm->pm_start_buf);
+        free(pm->pm_start_backup);
+        pm->pm_start_buf = pm->pm_start_backup = NULL;
         return -1;
+      }
+      pm->pm_start_backup_capacity = PASS_START_LIMIT;
       pm->pm_start_wait = 1;
       pm->pm_start_deadline = mclk() + sec2mono(PASS_START_SECONDS);
     }
@@ -1228,7 +1237,7 @@ pass_muxer_start_reset(pass_muxer_t *pm)
  * PSI path. Do not silently lose a recording just because no suitable
  * random access point is available within the bounded search window. */
 static void
-pass_muxer_start_finish(pass_muxer_t *pm, int synchronized)
+pass_muxer_start_finish(pass_muxer_t *pm, int synchronized, const char *reason)
 {
   const uint8_t *data = synchronized ? pm->pm_start_buf : pm->pm_start_backup;
   size_t len = synchronized ? pm->pm_start_len : pm->pm_start_backup_len;
@@ -1236,9 +1245,11 @@ pass_muxer_start_finish(pass_muxer_t *pm, int synchronized)
   pm->pm_start_wait = 0;
   if (!synchronized) {
     pm->pm_start_degraded = 1;
-    tvhwarn(LS_PASS, "IPTV recording: initial access point unavailable, preserving media");
+    tvhwarn(LS_PASS, "IPTV recording: initial access point unavailable, preserving media (reason=%s backup=%zu capacity=%zu)",
+            reason, pm->pm_start_backup_len, pm->pm_start_backup_capacity);
   } else {
-    tvhdebug(LS_PASS, "IPTV recording: initial video access point found");
+    tvhdebug(LS_PASS, "IPTV recording: initial video access point found (backup=%zu candidate=%zu capacity=%zu)",
+             pm->pm_start_backup_len, pm->pm_start_len, pm->pm_start_backup_capacity);
   }
   if (len && !pm->pm_error)
     pass_muxer_write_ts_bytes((muxer_t *)pm, data, len);
@@ -1246,6 +1257,7 @@ pass_muxer_start_finish(pass_muxer_t *pm, int synchronized)
   free(pm->pm_start_backup);
   pm->pm_start_buf = pm->pm_start_backup = NULL;
   pm->pm_start_len = pm->pm_start_backup_len = 0;
+  pm->pm_start_backup_capacity = 0;
 }
 
 static void
@@ -1267,9 +1279,8 @@ pass_muxer_write_ts(muxer_t *m, pktbuf_t *pb)
     return;
   }
   while (pm->pm_start_wait && left >= 188 && !pm->pm_error) {
-    if (mclk() >= pm->pm_start_deadline ||
-        pm->pm_start_backup_len > PASS_START_LIMIT - 188) {
-      pass_muxer_start_finish(pm, 0);
+    if (mclk() >= pm->pm_start_deadline) {
+      pass_muxer_start_finish(pm, 0, "deadline");
       break;
     }
     if (p[0] != 0x47 || (p[1] & 0x80) || (p[3] & 0xc0)) {
@@ -1282,6 +1293,26 @@ pass_muxer_write_ts(muxer_t *m, pktbuf_t *pb)
     if (pid == DVB_PAT_PID || pid == pm->pm_pmt_pid) {
       pass_muxer_write_ts_bytes(m, p, 188);
       goto next;
+    }
+    if (pm->pm_start_backup_len > pm->pm_start_backup_capacity - 188) {
+      size_t capacity = MIN(pm->pm_start_backup_capacity * 2,
+                            (size_t)PASS_START_BACKUP_MAX);
+      uint8_t *backup;
+      if (capacity <= pm->pm_start_backup_capacity) {
+        pass_muxer_start_finish(pm, 0, "capacity");
+        break;
+      }
+      backup = realloc(pm->pm_start_backup, capacity);
+      if (!backup) {
+        /* realloc failure preserves the old allocation. Flush it and
+         * let the normal write path consume the current packet once. */
+        pass_muxer_start_finish(pm, 0, "allocation");
+        break;
+      }
+      pm->pm_start_backup = backup;
+      pm->pm_start_backup_capacity = capacity;
+      tvhdebug(LS_PASS, "IPTV recording: startup backup grown to %zu bytes",
+               capacity);
     }
     memcpy(pm->pm_start_backup + pm->pm_start_backup_len, p, 188);
     pm->pm_start_backup_len += 188;
@@ -1361,7 +1392,7 @@ pass_muxer_write_ts(muxer_t *m, pktbuf_t *pb)
     if (result < 0 || (result > 0 && (!pm->pm_start_pat || !pm->pm_start_pmt))) {
       pass_muxer_start_reset(pm);
     } else if (result > 0) {
-      pass_muxer_start_finish(pm, 1);
+      pass_muxer_start_finish(pm, 1, "access-point");
     }
 next:
     p += 188;
@@ -1413,7 +1444,7 @@ pass_muxer_close(muxer_t *m)
   pass_muxer_t *pm = (pass_muxer_t*)m;
 
   if (pm->pm_start_wait)
-    pass_muxer_start_finish(pm, 0);
+    pass_muxer_start_finish(pm, 0, "close");
   if (pm->pm_start_degraded)
     m->m_errors++;
   if(pm->pm_spawn_pid > 0)
