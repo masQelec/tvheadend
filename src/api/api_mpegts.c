@@ -166,6 +166,47 @@ api_mpegts_network_scan
   return 0;
 }
 
+/* Validate the whole selection before requesting any playlist downloads. */
+static int
+api_mpegts_network_refetch
+  ( access_t *perm, void *opaque, const char *op, htsmsg_t *args, htsmsg_t **resp )
+{
+  htsmsg_field_t *f;
+  htsmsg_t *uuids;
+  const char *uuid;
+  mpegts_network_t *mn;
+  int err = 0, count = 0;
+  if (!(f = htsmsg_field_find(args, "uuid"))) return EINVAL;
+  uuids = htsmsg_field_get_list(f);
+  tvh_mutex_lock(&global_lock);
+  if (uuids) {
+    HTSMSG_FOREACH(f, uuids) {
+      uuid = htsmsg_field_get_str(f);
+      mn = uuid ? mpegts_network_find(uuid) : NULL;
+      if (!mn) { err = ENOENT; break; }
+      if (!mn->mn_refetch || !mn->mn_enabled) { err = EINVAL; break; }
+      count++;
+    }
+    if (!count) err = EINVAL;
+    if (!err) HTSMSG_FOREACH(f, uuids) {
+      mn = mpegts_network_find(htsmsg_field_get_str(f));
+      mn->mn_refetch(mn);
+    }
+  } else {
+    uuid = htsmsg_field_get_str(f);
+    mn = uuid ? mpegts_network_find(uuid) : NULL;
+    if (!mn) err = ENOENT;
+    else if (!mn->mn_refetch || !mn->mn_enabled) err = EINVAL;
+    else { mn->mn_refetch(mn); count = 1; }
+  }
+  tvh_mutex_unlock(&global_lock);
+  if (!err) {
+    *resp = htsmsg_create_map();
+    htsmsg_add_u32(*resp, "requested", count);
+  }
+  return err;
+}
+
 static int
 api_mpegts_network_muxclass
   ( access_t *perm, void *opaque, const char *op, htsmsg_t *args, htsmsg_t **resp )
@@ -421,6 +462,7 @@ api_mpegts_init ( void )
     { "mpegts/network/mux_class",  ACCESS_ADMIN, api_mpegts_network_muxclass, NULL },
     { "mpegts/network/mux_create", ACCESS_ADMIN, api_mpegts_network_muxcreate, NULL },
     { "mpegts/network/scan",       ACCESS_ADMIN, api_mpegts_network_scan, NULL },
+    { "mpegts/network/refetch",    ACCESS_ADMIN, api_mpegts_network_refetch, NULL },
     { "mpegts/mux/grid",           ACCESS_ADMIN, api_idnode_grid,  api_mpegts_mux_grid },
     { "mpegts/mux/class",          ACCESS_ADMIN, api_idnode_class, (void*)&mpegts_mux_class },
     { "mpegts/service/grid",       ACCESS_ADMIN, api_idnode_grid,  api_mpegts_service_grid },

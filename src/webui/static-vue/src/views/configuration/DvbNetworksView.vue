@@ -37,7 +37,7 @@ import IdnodeEditor from '@/components/IdnodeEditor.vue'
 import IdnodePickClassDialog from '@/components/IdnodePickClassDialog.vue'
 import ActionMenu from '@/components/ActionMenu.vue'
 import BooleanCell from '@/components/BooleanCell.vue'
-import { Radar } from 'lucide-vue-next'
+import { Radar, RefreshCw } from 'lucide-vue-next'
 import type { ColumnDef } from '@/types/column'
 import type { BaseRow } from '@/types/grid'
 import type { ActionDef } from '@/types/action'
@@ -152,6 +152,12 @@ const scan = useBulkAction({
     n === 1 ? t('Scan started on 1 network.') : t('Scan started on {0} networks.', n),
 })
 
+const refetch = useBulkAction({
+  endpoint: 'mpegts/network/refetch',
+  failPrefix: t('Failed to request playlist reload'),
+  successText: (n) => n === 1 ? t('Playlist reload requested on 1 network.') : t('Playlist reload requested on {0} networks.', n),
+})
+
 /* Add-class picker dialog state. Open when the user clicks Add;
  * Pick → openCreate(class); Cancel → just close. */
 const pickerVisible = ref(false)
@@ -182,8 +188,17 @@ function buildActions(selection: BaseRow[], clearSelection: () => void): ActionD
       label: t('Force Scan'),
       tooltip: t('Trigger a scan pass on the selected networks'),
       icon: Radar,
-      disabled: selection.length === 0 || scan.inflight.value,
+      disabled: selection.length === 0 || scan.inflight.value || refetch.inflight.value,
       onClick: () => scan.run(selection, clearSelection),
+    },
+    {
+      id: 'refetch',
+      label: t('Reload playlist'),
+      tooltip: t('Reload the playlist without forcing a service scan'),
+      icon: RefreshCw,
+      disabled: selection.length === 0 || refetch.inflight.value || scan.inflight.value ||
+        !selection.every((row) => row.can_refetch === true || row.can_refetch === 1),
+      onClick: () => refetch.run(selection, clearSelection),
     },
   ]
 }

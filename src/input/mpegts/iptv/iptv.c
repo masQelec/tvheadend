@@ -1062,6 +1062,12 @@ iptv_network_create_mux2
 }
 
 static void
+iptv_network_auto_refetch(mpegts_network_t *mn)
+{
+  iptv_auto_network_trigger((iptv_network_t *)mn);
+}
+
+static void
 iptv_network_auto_scan ( mpegts_network_t *mn )
 {
   iptv_auto_network_trigger((iptv_network_t *)mn);
@@ -1123,8 +1129,10 @@ iptv_network_create0
   in->mn_mux_class      = iptv_network_mux_class;
   in->mn_mux_create2    = iptv_network_create_mux2;
   in->mn_config_save    = iptv_network_config_save;
-  if (idc == &iptv_auto_network_class)
-    in->mn_scan         = iptv_network_auto_scan;
+  if (idc == &iptv_auto_network_class) {
+    in->mn_scan = iptv_network_auto_scan;
+    in->mn_refetch = iptv_network_auto_refetch;
+  }
  
   /* Defaults */
   in->mn_autodiscovery  = 0;

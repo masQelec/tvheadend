@@ -976,8 +976,16 @@ r11_reconcile_cuids(iptv_network_t *in, htsmsg_t *items,
   /* Unmatched entries are replacements/additions, not guessed identities.
    * Keep old muxes until the import has accepted every new entry.
    * Explicit per-item pointers prevent accidental CUID/URL adoption. */
-  LIST_FOREACH(mm, &in->mn_muxes, mm_network_link)
+  LIST_FOREACH(mm, &in->mn_muxes, mm_network_link) {
     old_count++;
+    if (!mm->mm_active) continue;
+    for (i = 0; i < n; i++)
+      if (plan[i].mux == (iptv_mux_t *)mm) break;
+    if (i == n) {
+      reason = "obsolete_mux_active";
+      goto done;
+    }
+  }
   *out_plan = plan;
   *out_count = n;
   plan = NULL;
@@ -1396,6 +1404,10 @@ iptv_auto_network_process_m3u(iptv_network_t *in, char *data,
       i++;
     }
   }
+  if ((size_t)total != i) {
+    tvherror(LS_IPTV, "R12 incomplete playlist import; obsolete mux removal inhibited");
+    ret = -1;
+  }
   if (migration > 0) {
     if ((size_t)total == nplan) {
       for (i = 0; i < nplan; i++) {
@@ -1478,6 +1490,11 @@ iptv_auto_network_process(void *aux, const char *last_url,
     for (mm = LIST_FIRST(&in->mn_muxes); mm; mm = mm2) {
       mm2 = LIST_NEXT(mm, mm_network_link);
       if (((iptv_mux_t *)mm)->im_delete_flag) {
+        if (mm->mm_active) {
+          ((iptv_mux_t *)mm)->im_delete_flag = 0;
+          tvhinfo(LS_IPTV, "R12 obsolete active mux retained until next refresh");
+          continue;
+        }
         mm->mm_delete(mm, 1);
         count++;
       }
@@ -1487,7 +1504,7 @@ iptv_auto_network_process(void *aux, const char *last_url,
   } else {
     LIST_FOREACH(mm, &in->mn_muxes, mm_network_link)
       ((iptv_mux_t *)mm)->im_delete_flag = 0;
-    tvherror(LS_IPTV, "unknown playlist format for network '%s'", in->mn_network_name);
+    tvherror(LS_IPTV, "playlist rejected or incomplete for network '%s'", in->mn_network_name);
   }
 
   return -1;

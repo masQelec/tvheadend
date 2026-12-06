@@ -130,6 +130,15 @@ mpegts_network_class_get_scanq_length ( void *ptr )
   return &n;
 }
 
+static const void *
+mpegts_network_class_get_can_refetch(void *ptr)
+{
+  static int available;
+  mpegts_network_t *mn = ptr;
+  available = mn->mn_refetch != NULL && mn->mn_enabled;
+  return &available;
+}
+
 static void
 mpegts_network_class_idlescan_notify ( void *p, const char *lang )
 {
@@ -358,6 +367,13 @@ const idclass_t mpegts_network_class =
       .desc     = N_("The number of muxes left to scan on this network."),
       .opts     = PO_RDONLY | PO_NOSAVE,
       .get      = mpegts_network_class_get_scanq_length,
+    },
+    {
+      .type     = PT_BOOL,
+      .id       = "can_refetch",
+      .name     = N_("Playlist reload available"),
+      .opts     = PO_RDONLY | PO_NOSAVE | PO_HIDDEN,
+      .get      = mpegts_network_class_get_can_refetch,
     },
     {
        .type     = PT_BOOL,
