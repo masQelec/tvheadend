@@ -892,6 +892,46 @@ r11_reconcile_cuids(iptv_network_t *in, htsmsg_t *items,
     i++;
   }
 
+  /* Second pass: a URL may change along with its CUID. Require a
+   * unique, exact, nonempty name AND EPG identifier on both sides.
+   * Do not use order, a reused CUID, or a name-only heuristic. */
+  for (i = 0; i < n; i++) {
+    size_t new_matches = 0, old_matches = 0;
+    iptv_mux_t *candidate = NULL;
+    if (plan[i].mux) continue;
+    name = htsmsg_get_str(plan[i].item, "m3u-name");
+    epgid = htsmsg_get_str(plan[i].item, "tvg-id");
+    if (!name || !*name || !epgid || !*epgid) continue;
+    for (j = 0; j < n; j++) {
+      const char *nn = htsmsg_get_str(plan[j].item, "m3u-name");
+      const char *ee = htsmsg_get_str(plan[j].item, "tvg-id");
+      if (nn && ee && !strcmp(nn, name) && !strcmp(ee, epgid))
+        new_matches++;
+    }
+    if (new_matches != 1) continue;
+    LIST_FOREACH(mm, &in->mn_muxes, mm_network_link) {
+      im = (iptv_mux_t *)mm;
+      if (im->mm_iptv_svcname && im->mm_iptv_epgid &&
+          !strcmp(im->mm_iptv_svcname, name) &&
+          !strcmp(im->mm_iptv_epgid, epgid)) {
+        candidate = im;
+        old_matches++;
+      }
+    }
+    if (old_matches != 1 || !candidate->mm_iptv_cuid) continue;
+    for (j = 0; j < n; j++)
+      if (plan[j].mux == candidate) break;
+    if (j != n) continue;
+    plan[i].mux = candidate;
+    matched++;
+    cuid = htsmsg_get_str(plan[i].item, "CUID");
+    if (strcmp(candidate->mm_iptv_cuid, cuid)) {
+      plan[i].replacement = strdup(cuid);
+      if (!plan[i].replacement) goto done;
+      changed++;
+    }
+  }
+
   /* An unmatched old and new entry can mean a simultaneous URL change.
    * Do not guess its identity or silently discard its recordings. */
   LIST_FOREACH(mm, &in->mn_muxes, mm_network_link)
