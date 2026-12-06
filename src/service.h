@@ -223,6 +223,10 @@ typedef struct service {
 
   int (*s_grace_period)(struct service *t);
 
+  /* Optional source-owned input recovery; called under global_lock,
+   * never with s_stream_mutex held. */
+  int (*s_defer_input_timeout)(struct service *t);
+
   void (*s_delete)(struct service *t, int delconf);
 
   void (*s_unref)(struct service *t);

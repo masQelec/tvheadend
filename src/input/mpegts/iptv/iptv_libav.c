@@ -42,6 +42,8 @@ typedef struct {
   int64_t io_deadline;
   int io_timed_out; /* sticky until the session ends */
   int http_input;
+  int input_waiting; /* atomic: input operation or retry, not output backpressure */
+  int64_t last_input_us; /* atomic: last successful upstream packet */
   int nested_http_error;
   int (*original_io_open)(AVFormatContext *, AVIOContext **, const char *, int, AVDictionary **);
   int64_t timeline_end_us; /* worker-owned, AV_NOPTS_VALUE until media */
@@ -216,6 +218,8 @@ iptv_libav_session(iptv_libav_priv_t *la, int *stable, int *input_error)
   *input_error = 0;
   la->io_timed_out = 0;
   la->nested_http_error = 0;
+  atomic_set_s64(&la->last_input_us, 0);
+  atomic_set(&la->input_waiting, 1);
 
   buf = av_malloc(WRITE_BUFFER_SIZE);
   if (buf == NULL)
@@ -308,6 +312,7 @@ iptv_libav_session(iptv_libav_priv_t *la, int *stable, int *input_error)
   /* A fresh live session can also begin in the middle of a GOP. */
   waiting_keyframe = video_index >= 0 && (la->http_input || !offset_set);
   while (atomic_get(&la->running)) {
+    atomic_set(&la->input_waiting, 1);
     iptv_libav_io_begin(la);
     ret = av_read_frame(la->ictx, &pkt);
     ret = iptv_libav_io_end(la, ret);
@@ -323,6 +328,8 @@ iptv_libav_session(iptv_libav_priv_t *la, int *stable, int *input_error)
         tvherror(LS_IPTV, "libav: unable to read frame: %s", av_err2str(ret));
       break;
     }
+    atomic_set_s64(&la->last_input_us, av_gettime_relative());
+    atomic_set(&la->input_waiting, 0);
     if (atomic_get(&la->running) == 0)
       goto unref;
     if ((pkt.dts != AV_NOPTS_VALUE && pkt.dts < 0) ||
@@ -446,6 +453,8 @@ iptv_libav_thread(void *aux)
     if (!atomic_get(&la->running) || !la->http_input || !input_error ||
         !iptv_libav_retryable(ret))
       break;
+    atomic_set_s64(&la->last_input_us, 0);
+    atomic_set(&la->input_waiting, 1);
     if (stable)
       attempt = 0;
     delay = delays[attempt];
@@ -473,6 +482,7 @@ iptv_libav_thread(void *aux)
       tvh_usleep(100000);
   }
 
+  atomic_set(&la->input_waiting, 0);
   if (!atomic_get(&la->running))
     tvhdebug(LS_IPTV, "libav: input worker cancelled");
   else if (ret == AVERROR_EOF)
@@ -532,6 +542,7 @@ iptv_libav_start
   if (iptv_input_fd_started(mi, im))
     goto fail_pipe;
   atomic_set(&la->running, 1);
+  atomic_set(&la->input_waiting, 1);
   atomic_set(&la->pause, 0);
   sbuf_init(&la->sbuf);
   im->im_opaque = la;
@@ -638,6 +649,22 @@ iptv_libav_pause ( iptv_input_t *mi, iptv_mux_t *im, int pause )
   }
 }
 
+/* Only a live HTTP input worker waiting for upstream data can extend
+ * the service timeout. Healthy input feeding an invalid service and
+ * output backpressure must not disable the native timeout. */
+static int
+iptv_libav_defer_input_timeout(iptv_mux_t *im)
+{
+  iptv_libav_priv_t *la = im->im_opaque;
+  int64_t last;
+
+  if (!la || !la->http_input || !atomic_get(&la->running) ||
+      !atomic_get(&la->input_waiting))
+    return 0;
+  last = atomic_get_s64(&la->last_input_us);
+  return !last || av_gettime_relative() - last >= 5000000LL;
+}
+
 /*
  * Initialise libav handler
  */
@@ -652,6 +679,7 @@ iptv_libav_init ( void )
       .stop   = iptv_libav_stop,
       .read   = iptv_libav_read,
       .pause  = iptv_libav_pause,
+      .defer_input_timeout = iptv_libav_defer_input_timeout,
     },
   };
   iptv_handler_register(ih, ARRAY_SIZE(ih));

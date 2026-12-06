@@ -47,6 +47,8 @@ struct iptv_handler
   void    (*stop)  ( iptv_input_t *mi, iptv_mux_t *im );
   ssize_t (*read)  ( iptv_input_t *mi, iptv_mux_t *im );
   void    (*pause) ( iptv_input_t *mi, iptv_mux_t *im, int pause );
+  /* Called with iptv_lock held; must not take global_lock. */
+  int     (*defer_input_timeout) ( iptv_mux_t *im );
   
   RB_ENTRY(iptv_handler) link;
 };

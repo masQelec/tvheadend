@@ -245,6 +245,24 @@ iptv_input_get_grace ( mpegts_input_t *mi, mpegts_mux_t *mm )
   return in->in_max_timeout;
 }
 
+/* The service timer holds global_lock, but not the stream mutex.
+ * Protect handler lifetime against the IPTV poll/teardown paths. */
+static int
+iptv_input_defer_timeout(mpegts_input_t *mi, mpegts_mux_t *mm)
+{
+  iptv_mux_t *im = (iptv_mux_t *)mm;
+  int defer = 0;
+
+  lock_assert(&global_lock);
+  tvh_mutex_lock(&iptv_lock);
+  if (im->mm_active && im->mm_active->mmi_input == mi &&
+      !im->im_terminal_queued && im->im_handler &&
+      im->im_handler->defer_input_timeout)
+    defer = im->im_handler->defer_input_timeout(im);
+  tvh_mutex_unlock(&iptv_lock);
+  return defer;
+}
+
 static int
 iptv_input_get_priority ( mpegts_input_t *mi, mpegts_mux_t *mm, int flags )
 {
@@ -1255,6 +1273,7 @@ iptv_create_input ( void *tpool )
   input->mi_is_enabled     = iptv_input_is_enabled;
   input->mi_get_weight     = iptv_input_get_weight;
   input->mi_get_grace      = iptv_input_get_grace;
+  input->mi_defer_input_timeout = iptv_input_defer_timeout;
   input->mi_get_priority   = iptv_input_get_priority;
   input->mi_display_name   = iptv_input_display_name;
   input->mi_enabled        = 1;

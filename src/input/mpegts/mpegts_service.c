@@ -604,6 +604,18 @@ mpegts_service_grace_period(service_t *t)
   return r ?: 10;  
 }
 
+/* Raw mux scans and table subscriptions keep their native deadlines. */
+static int
+mpegts_service_defer_input_timeout(service_t *t)
+{
+  mpegts_service_t *ms = (mpegts_service_t *)t;
+  mpegts_input_t *mi = ms->s_dvb_active_input;
+
+  lock_assert(&global_lock);
+  return t->s_type == STYPE_STD && mi && mi->mi_defer_input_timeout &&
+         mi->mi_defer_input_timeout(mi, ms->s_dvb_mux);
+}
+
 /*
  * Channel number
  */
@@ -952,6 +964,7 @@ mpegts_service_create0
   s->s_refresh_feed   = mpegts_service_refresh;
   s->s_setsourceinfo  = mpegts_service_setsourceinfo;
   s->s_grace_period   = mpegts_service_grace_period;
+  s->s_defer_input_timeout = mpegts_service_defer_input_timeout;
   s->s_channel_number = mpegts_service_channel_number;
   s->s_channel_name   = mpegts_service_channel_name;
   s->s_source         = mpegts_service_source;
@@ -1266,6 +1279,7 @@ mpegts_service_create_raw ( mpegts_mux_t *mm )
   s->s_refresh_feed   = mpegts_service_refresh;
   s->s_setsourceinfo  = mpegts_service_raw_setsourceinfo;
   s->s_grace_period   = mpegts_service_grace_period;
+  s->s_defer_input_timeout = mpegts_service_defer_input_timeout;
   s->s_channel_number = mpegts_service_channel_number;
   s->s_channel_name   = mpegts_service_channel_name;
   s->s_source         = mpegts_service_source;

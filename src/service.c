@@ -351,6 +351,10 @@ service_start(service_t *t, int instance, int weight, int flags,
   stimeout += postpone;
   t->s_timeout = timeout;
   t->s_grace_delay = stimeout;
+  /* Give the client time to receive a renewed grace message. Keep the
+   * actual native timer interval unchanged. */
+  if (t->s_defer_input_timeout && t->s_defer_input_timeout(t))
+    t->s_grace_delay = MAX(stimeout, 30);
   if (stimeout > 0)
     mtimer_arm_rel(&t->s_receive_timer, service_data_timeout, t,
                    sec2mono(stimeout));
@@ -836,21 +840,34 @@ static void
 service_data_timeout(void *aux)
 {
   service_t *t = aux;
-  int flags = 0;
+  int flags = 0, defer, deferred = 0;
 
+  lock_assert(&global_lock);
+  /* Query the source before taking s_stream_mutex: IPTV lock ordering
+   * must not be inverted by the timer. */
+  defer = t->s_defer_input_timeout && t->s_defer_input_timeout(t);
   tvh_mutex_lock(&t->s_stream_mutex);
 
   if(!(t->s_streaming_status & TSS_PACKETS))
     flags |= TSS_GRACEPERIOD;
   if(!(t->s_streaming_live & TSS_LIVE))
     flags |= TSS_TIMEOUT;
-  if (flags)
+  if (flags && defer) {
+    deferred = 1;
+    /* Do not hide existing access/tuning/descrambler errors. Only this
+     * timer's missing-input flags are deferred while the source retries. */
+    if (flags & TSS_GRACEPERIOD)
+      streaming_service_deliver(t, streaming_msg_create_code(SMT_GRACE, 15));
+  } else if (flags) {
     service_set_streaming_status_flags(t, flags);
+  }
   t->s_streaming_live &= ~TSS_LIVE;
 
   tvh_mutex_unlock(&t->s_stream_mutex);
 
-  if (t->s_timeout > 0)
+  if (deferred)
+    mtimer_arm_rel(&t->s_receive_timer, service_data_timeout, t, sec2mono(5));
+  else if (t->s_timeout > 0)
     mtimer_arm_rel(&t->s_receive_timer, service_data_timeout, t,
                    sec2mono(t->s_timeout));
 }
