@@ -254,6 +254,7 @@ int dvr_entry_is_finished(dvr_entry_t *entry, int flags)
 
   int removed = entry->de_file_removed ||                       /* Removed by tvheadend */
                 (entry->de_sched_state != DVR_MISSED_TIME &&
+                 !(entry->de_last_error && htsmsg_is_empty(entry->de_files)) &&
                  dvr_get_filesize(entry, 0) < 0);		/* Removed externally? */
   int success = entry->de_sched_state == DVR_COMPLETED;
 
@@ -790,6 +791,8 @@ dvr_entry_status(dvr_entry_t *de)
       default:
         break;
     }
+    if (de->de_last_error && htsmsg_is_empty(de->de_files))
+      return streaming_code2txt(de->de_last_error);
     if (dvr_get_filesize(de, 0) < 0 && !de->de_file_removed)
       return N_("File missing");
     if(de->de_last_error != SM_CODE_FORCE_OK &&
@@ -801,7 +804,12 @@ dvr_entry_status(dvr_entry_t *de)
       return N_("Completed OK");
 
   case DVR_MISSED_TIME:
-    if (de->de_last_error == SM_CODE_SVC_NOT_ENABLED || de->de_last_error == SM_CODE_NO_SPACE)
+    if (de->de_last_error == SM_CODE_INVALID_TARGET)
+      return N_("File not created");
+    if (de->de_last_error == SM_CODE_SVC_NOT_ENABLED ||
+        de->de_last_error == SM_CODE_NO_SPACE ||
+        de->de_last_error == SM_CODE_NO_INPUT ||
+        de->de_last_error == SM_CODE_DATA_TIMEOUT)
       return streaming_code2txt(de->de_last_error);
     return N_("Time missed");
 
@@ -3272,6 +3280,9 @@ dvr_stop_recording(dvr_entry_t *de, int stopcode, int saveconf, int clone)
 
   /* The recording worker has joined: its gap count is now stable.
    * Never replace explicit cancellation or storage failures. */
+  if (stopcode == SM_CODE_OK && htsmsg_is_empty(de->de_files) &&
+      (de->de_input_gaps || rec_state == DVR_RS_PENDING))
+    stopcode = SM_CODE_NO_INPUT;
   if (stopcode == SM_CODE_OK && de->de_input_gaps)
     stopcode = SM_CODE_DATA_TIMEOUT;
 
@@ -3393,9 +3404,12 @@ dvr_entry_start_recording(dvr_entry_t *de, int clone)
   }
 
   if (!clone && (r = dvr_rec_subscribe(de)) < 0) {
+    de->de_dont_reschedule = 1;
     dvr_entry_completed(de, r == -EPERM ? SM_CODE_USER_ACCESS :
                            (r == -EOVERFLOW ? SM_CODE_USER_LIMIT :
-                            SM_CODE_BAD_SOURCE));
+                            (r == -EIO ? SM_CODE_INVALID_TARGET :
+                             SM_CODE_BAD_SOURCE)));
+    idnode_changed(&de->de_id);
     return;
   }
 
