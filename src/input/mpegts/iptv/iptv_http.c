@@ -264,7 +264,7 @@ iptv_http_ts_free(http_priv_t *hp)
   }
 }
 
-/* Only explicitly labelled MPEG-TS, with five aligned sync bytes, is
+/* Only MPEG-TS candidates with five aligned sync bytes are
  * eligible. Other media keeps the old byte path. Once protected, an
  * incompatible new connection must not mix incompatible epochs. */
 static int
@@ -372,7 +372,15 @@ iptv_http_header ( http_client_t *hc )
   hp->m3u_header = 0;
   hp->off = 0;
   tvh_mutex_lock(&iptv_lock);
-  hp->ts_candidate = !hp->hls_seen && s && !strcasecmp(s, "video/mp2t");
+  /* Generic or absent content types are common on IPTV servers.
+   * The five-packet probe below still requires aligned TS before
+   * allocating the recovery state. Known HLS never enters this path. */
+  hp->ts_candidate = !hp->hls_seen &&
+    (!s || !*s || !strcasecmp(s, "video/mp2t") ||
+     !strcasecmp(s, "application/octet-stream") ||
+     !strcasecmp(s, "binary/octet-stream") ||
+     !strcasecmp(s, "video/mpeg") ||
+     !strcasecmp(s, "application/mpeg"));
   if (hp->ts_recovery && !hp->ts_candidate &&
       hp->ts_recovery->mode == IPTV_RECOVERY_ACTIVE) {
     iptv_input_terminal(hp->mi, im, SM_CODE_NO_INPUT);
