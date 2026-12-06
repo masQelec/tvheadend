@@ -1416,6 +1416,8 @@ main(int argc, char **argv)
   tvh_mutex_unlock(&global_lock);
 
   tvhftrace(LS_MAIN, epggrab_done);
+  /* Persist pending channel/service mappings while the graph is intact. */
+  tvhftrace(LS_MAIN, idnode_save_flush);
 #if ENABLE_MPEGTS
   tvhftrace(LS_MAIN, mpegts_done);
 #endif

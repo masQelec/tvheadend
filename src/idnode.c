@@ -48,6 +48,8 @@ static RB_HEAD(,idclass_link)   idrootclasses;
 static TAILQ_HEAD(,idnode_save) idnodes_save;
 
 static tvh_cond_t save_cond;
+static tvh_cond_t save_flush_cond;
+static int        save_flush_requested; /* protected by global_lock */
 static pthread_t  save_tid;
 static int        save_running;
 static mtimer_t   save_timer;
@@ -1950,8 +1952,16 @@ save_thread ( void *aux )
   tvh_mutex_lock(&global_lock);
 
   while (atomic_get(&save_running)) {
-    if ((ise = TAILQ_FIRST(&idnodes_save)) == NULL ||
-        ise->ise_reqtime + IDNODE_SAVE_DELAY > mclk()) {
+    ise = TAILQ_FIRST(&idnodes_save);
+    /* A shutdown flush bypasses the normal coalescing delay.  Only
+     * acknowledge an empty queue here, after the previous write has
+     * completed and global_lock has been reacquired. */
+    if (!ise && save_flush_requested) {
+      save_flush_requested = 0;
+      tvh_cond_signal(&save_flush_cond, 1);
+    }
+    if (!ise || (!save_flush_requested &&
+                 ise->ise_reqtime + IDNODE_SAVE_DELAY > mclk())) {
       tvh_mutex_lock(&idnode_lnotify_mutex);
       lnotify = !uuid_set_empty(&idnode_lnotify_set) ||
                 !uuid_set_empty(&idnode_lnotify_title_set);
@@ -2057,6 +2067,7 @@ idnode_boot(void)
   RB_INIT(&idrootclasses);
   TAILQ_INIT(&idnodes_save);
   tvh_cond_init(&save_cond, 1);
+  tvh_cond_init(&save_flush_cond, 1);
   uuid_set_init(&idnode_lnotify_set, 10);
   uuid_set_init(&idnode_lnotify_title_set, 10);
 }
@@ -2066,6 +2077,22 @@ idnode_init(void)
 {
   atomic_set(&save_running, 1);
   tvh_thread_create(&save_tid, NULL, save_thread, NULL, "save");
+}
+
+/* Called with global_lock not held, before shutdown destroys the
+ * relationships serialized by pending idnodes (e.g. channel services).
+ * The existing save worker remains the sole asynchronous writer. */
+void
+idnode_save_flush(void)
+{
+  tvh_mutex_lock(&global_lock);
+  if (atomic_get(&save_running)) {
+    save_flush_requested = 1;
+    tvh_cond_signal(&save_cond, 0);
+    while (save_flush_requested)
+      tvh_cond_wait(&save_flush_cond, &global_lock);
+  }
+  tvh_mutex_unlock(&global_lock);
 }
 
 void
