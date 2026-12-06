@@ -88,6 +88,31 @@ int main(void)
   assert(iptv_program_pmt(&m, pmt, sizeof pmt) == -1 && !m.valid);
   pmt[16] = 0; crc(pmt, sizeof pmt);
   assert(!iptv_program_pmt(&m, pmt, sizeof pmt));
+  /* DVB private audio descriptors: preserve stream type and identity. */
+  {
+    uint8_t audio_pmt[] = {
+      2,0xb0,26,0,1,0xc1,0,0,
+      0xe1,0,0xf0,0,
+      0x1b,0xe1,0,0xf0,0,
+      0x06,0xe1,1,0xf0,3,0x6a,1,0,
+      0,0,0,0
+    };
+    crc(audio_pmt, sizeof audio_pmt);
+    assert(!iptv_program_pmt(&m, audio_pmt, sizeof audio_pmt));
+    assert(m.stream_type[257] == 0x06 && m.private_audio[257] == 0x6a);
+    audio_pmt[22] = 0x7a; crc(audio_pmt, sizeof audio_pmt);
+    assert(!iptv_program_pmt(&m, audio_pmt, sizeof audio_pmt));
+    assert(m.private_audio[257] == 0x7a);
+    audio_pmt[22] = 0x52; crc(audio_pmt, sizeof audio_pmt);
+    assert(!iptv_program_pmt(&m, audio_pmt, sizeof audio_pmt));
+    assert(!m.private_audio[257]);
+    audio_pmt[22] = 0x6a; audio_pmt[24] = 0x80;
+    crc(audio_pmt, sizeof audio_pmt);
+    assert(iptv_program_pmt(&m, audio_pmt, sizeof audio_pmt) == -1);
+    audio_pmt[24] = 0; audio_pmt[23] = 2;
+    crc(audio_pmt, sizeof audio_pmt);
+    assert(iptv_program_pmt(&m, audio_pmt, sizeof audio_pmt) == -1);
+  }
   /* Multi-program input is intentionally unsupported. */
   assert(iptv_program_pat(&m, multi, sizeof multi) == -1);
   assert(!m.valid && !m.program);
