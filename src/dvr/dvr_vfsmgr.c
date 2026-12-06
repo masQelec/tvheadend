@@ -539,6 +539,7 @@ dvr_get_usb_disk_space(dvr_config_t *cfg, struct statvfs *diskdata,
   unsigned long expected = 0, current = 0;
   struct statvfs pinned;
   int fd, ok = 0;
+  dvr_vfs_t *dvfs;
 
   lock_assert(&global_lock);
   if (!cfg || !cfg->dvr_enabled ||
@@ -556,12 +557,18 @@ dvr_get_usb_disk_space(dvr_config_t *cfg, struct statvfs *diskdata,
       (uint64_t)pinned.f_bavail * pinned.f_frsize >= 1024ULL * 1024 * 1024 &&
       (int64_t)pinned.f_bavail * pinned.f_frsize >= MIB(cfg->dvr_cleanup_threshold_free) &&
       !tvh_vfs_fsid_build(path, diskdata, fsid) &&
-      diskdata->f_fsid == pinned.f_fsid &&
+      tvh_fsid(diskdata->f_fsid) == tvh_fsid(pinned.f_fsid) &&
       dvr_usb_storage_check_mount_identity(path, &current) == 1 &&
       expected == current &&
       dvr_usb_secure_root_is_current(fd, path)) {
-    *diskdata = pinned;
-    ok = 1;
+    /* Re-evaluate the accounting threshold against the verified volume,
+     * not the path observed before opening it. */
+    dvfs = dvr_vfs_find(NULL, fsid);
+    if (!cfg->dvr_cleanup_threshold_used ||
+        (dvfs && dvfs->used_size <= MIB(cfg->dvr_cleanup_threshold_used))) {
+      *diskdata = pinned;
+      ok = 1;
+    }
   }
   close(fd);
   return ok ? 0 : -1;
@@ -759,7 +766,7 @@ dvr_get_disk_space(int64_t *bfree, int64_t *bused, int64_t *btotal)
   int res = 0;
 
   tvh_mutex_lock(&dvr_disk_space_mutex);
-  if (dvr_bfree || dvr_btotal) {
+  if (dvr_btotal > 0) {
     *bfree = dvr_bfree;
     *bused = dvr_bused;
     *btotal = dvr_btotal;
