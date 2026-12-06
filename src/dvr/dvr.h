@@ -293,6 +293,9 @@ typedef struct dvr_entry {
    */
   uint32_t de_data_errors;
 
+  /* Prolonged gaps in recording input, counted once per gap. */
+  uint32_t de_input_gaps;
+
   /**
    * Last error, see SM_CODE_ defines
    */
