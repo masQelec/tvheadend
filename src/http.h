@@ -454,6 +454,8 @@ struct http_client {
   int     (*hc_rtp_data_received)(http_client_t *hc, void *buf, size_t len);
   int     (*hc_rtp_data_complete)(http_client_t *hc);
   void    (*hc_conn_closed)  (http_client_t *hc, int err);
+  /* Worker completion, after redirect/reconnect decisions, outside hc_mutex. */
+  void    (*hc_run_finished) (http_client_t *hc, int result);
 };
 
 void http_client_init ( void );

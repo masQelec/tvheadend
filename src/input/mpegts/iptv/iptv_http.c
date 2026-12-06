@@ -63,6 +63,27 @@ typedef struct http_priv {
 
 static int iptv_http_complete_key ( http_client_t *hc );
 
+/* Only called after the HTTP worker has finished processing the response.
+ * Ordinary HLS segment transitions/redirects return RECEIVING, not DONE.
+ * Never close or rebuild the client from its own worker callback. */
+static void
+r19_http_finished(http_client_t *hc, int result)
+{
+  http_priv_t *hp = hc->hc_aux;
+  int reason;
+  tvh_mutex_lock(&iptv_lock);
+  if (hp && !hp->shutdown && hp->im && hp->im->mm_active &&
+      !hp->im->im_terminal_queued) {
+    reason = (hc->hc_code == HTTP_STATUS_UNAUTHORIZED ||
+              hc->hc_code == HTTP_STATUS_FORBIDDEN) ?
+             SM_CODE_NO_ACCESS : SM_CODE_NO_INPUT;
+    tvhinfo(LS_IPTV, "R19 HTTP input ended: status=%d result=%d",
+            hc->hc_code, result);
+    iptv_input_terminal(hp->mi, hp->im, reason);
+  }
+  tvh_mutex_unlock(&iptv_lock);
+}
+
 /*
  *
  */
@@ -579,6 +600,7 @@ iptv_http_start
   sbuf_reset_and_alloc(&im->mm_iptv_buffer, IPTV_BUF_SIZE);
 
   hp = calloc(1, sizeof(*hp));
+  if (!hp) return SM_CODE_TUNING_FAILED;
   hp->mi = mi;
   hp->im = im;
   if (!(hc = http_client_connect(hp, HTTP_VERSION_1_1, u->scheme,
@@ -590,6 +612,7 @@ iptv_http_start
   hc->hc_hdr_received    = iptv_http_header;
   hc->hc_data_received   = iptv_http_data;
   hc->hc_data_complete   = iptv_http_complete;
+  hc->hc_run_finished    = r19_http_finished;
   hc->hc_handle_location = 1;        /* allow redirects */
   hc->hc_io_size         = 128*1024; /* increase buffering */
   hp->hc = hc;
@@ -600,7 +623,11 @@ iptv_http_start
   http_client_register(hc);          /* register to the HTTP thread */
   r = http_client_simple(hc, u);
   if (r < 0) {
+    /* Closing a registered client can wait for callbacks using iptv_lock. */
+    hp->shutdown = 1;
+    tvh_mutex_unlock(&iptv_lock);
     iptv_http_free(hp);
+    tvh_mutex_lock(&iptv_lock);
     im->im_data = NULL;
     return SM_CODE_TUNING_FAILED;
   }
