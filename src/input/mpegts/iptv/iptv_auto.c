@@ -866,24 +866,75 @@ r11_url(const char *url, const http_arg_list_t *remove_args)
  * Use the same supported schemes and URL parsing rules as the importer.
  * This is a validation barrier, not a transaction for allocation failures.
  */
+/* Share comparison-key normalization between validation and application. */
 static int
-r18_validate_items(htsmsg_t *items, const http_arg_list_t *remove_args)
+r18_comparison_url(url_t *u, url_t *u2,
+                   const http_arg_list_t *ignore_args, int ignore_path)
+{
+  http_arg_list_t args;
+  http_arg_t *ra1, *ra2, *ra2_next;
+  char *s;
+  /* remove requested arguments to ignore */
+  if (!http_args_empty(ignore_args) || ignore_path > 0) {
+    urlcopy(u2, u);
+    if (!http_args_empty(ignore_args)) {
+      http_arg_init(&args);
+      http_parse_args(&args, u2->query);
+      TAILQ_FOREACH(ra1, ignore_args, link)
+        for (ra2 = TAILQ_FIRST(&args); ra2; ra2 = ra2_next) {
+          ra2_next = TAILQ_NEXT(ra2, link);
+          if (strcmp(ra1->key, ra2->key) == 0)
+            http_arg_remove(&args, ra2);
+        }
+      free(u2->query);
+      u2->query = http_arg_get_query(&args);
+      http_arg_flush(&args);
+    }
+    if (ignore_path > 0 && u2->path) {
+      for (; ignore_path > 0; ignore_path--) {
+        s = strrchr(u2->path, '/');
+        if (s)
+          *s = '\0';
+      }
+    }
+    if (urlrecompose(u2)) return -1;
+  }
+
+  return 0;
+}
+
+static int
+r18_validate_items(iptv_network_t *in, htsmsg_t *items,
+                   const http_arg_list_t *remove_args,
+                   const http_arg_list_t *ignore_args, int ignore_path)
 {
   htsmsg_field_t *f;
-  size_t count = 0;
+  size_t count = 0, i = 0, j;
+  char **keys = NULL;
+  const char **cuids = NULL;
+  int rc = -1;
   if (!items) return -1;
+  HTSMSG_FOREACH(f, items) count++;
+  if (!count) return -1;
+  keys = calloc(count, sizeof(*keys));
+  cuids = calloc(count, sizeof(*cuids));
+  if (!keys || !cuids) goto done;
   HTSMSG_FOREACH(f, items) {
     htsmsg_t *item = htsmsg_field_get_map(f);
-    const char *url, *cuid;
-    url_t u;
-    int bad;
-    if (!item) return -1;
+    const char *url, *cuid, *key;
+    url_t u, u2;
+    int bad = 0;
+    mpegts_mux_t *mm;
+    unsigned legacy = 0;
+    if (!item) goto done;
     url = htsmsg_get_str(item, "m3u-url");
     cuid = htsmsg_get_str(item, "CUID");
     if (!url || !*url || (cuid && !g3an_valid_cuid(cuid)))
-      return -1;
+      goto done;
+    cuids[i] = cuid;
     if (!strncmp(url, "pipe://", 7)) {
-      if (!url[7]) return -1;
+      if (!url[7]) goto done;
+      keys[i] = strdup(url);
     } else {
       if (strncmp(url, "file://", 7) &&
           strncmp(url, "http://", 7) &&
@@ -892,17 +943,45 @@ r18_validate_items(htsmsg_t *items, const http_arg_list_t *remove_args)
           strncmp(url, "rtsps://", 8) &&
           strncmp(url, "udp://", 6) &&
           strncmp(url, "rtp://", 6))
-        return -1;
+        goto done;
       urlinit(&u);
+      urlinit(&u2);
+      key = url;
       bad = urlparse(url, &u) || !u.host || !*u.host;
-      if (!bad && !http_args_empty(remove_args))
+      if (!bad && !http_args_empty(remove_args)) {
         bad = iptv_auto_remove_url_args(&u, remove_args);
+        if (!bad) key = u.raw;
+      }
+      if (!bad) bad = r18_comparison_url(&u, &u2, ignore_args, ignore_path);
+      if (!bad && u2.raw) key = u2.raw;
+      if (!bad && key) keys[i] = strdup(key);
+      if (u.raw != u2.raw) urlreset(&u2);
       urlreset(&u);
-      if (bad) return -1;
+      if (bad) goto done;
     }
-    count++;
+    if (!keys[i]) goto done;
+    for (j = 0; j < i; j++) {
+      if (cuid && cuids[j] && !strcmp(cuid, cuids[j])) goto done;
+      /* A distinct CUID is authoritative; lossy URL comparison must
+       * never cause two entries to adopt the same legacy mux. */
+      if (!strcmp(keys[i], keys[j])) goto done;
+    }
+    LIST_FOREACH(mm, &in->mn_muxes, mm_network_link) {
+      iptv_mux_t *im = (iptv_mux_t *)mm;
+      if (strcmp(im->mm_iptv_url_cmpid ?: (im->mm_iptv_url ?: ""), keys[i]))
+        continue;
+      if (!im->mm_iptv_cuid) legacy++;
+      else if (!cuid) goto done;
+    }
+    if (legacy > 1) goto done;
+    i++;
   }
-  return count ? 0 : -1;
+  rc = 0;
+done:
+  if (keys) for (j = 0; j < count; j++) free(keys[j]);
+  free(keys);
+  free(cuids);
+  return rc;
 }
 
 static int
@@ -1093,13 +1172,10 @@ iptv_auto_network_process_m3u_item(iptv_network_t *in,
   iptv_auto_channel_snapshot_t *name_snapshots = NULL;
   size_t name_snapshots_count = 0;
   size_t k;
-  http_arg_list_t args;
-  http_arg_t *ra1, *ra2, *ra2_next;
   size_t l;
   int64_t chnum2, vlcprog;
   const char *url, *url2, *name, *logo, *epgid, *tags, *cuid;
   iptv_mux_t *by_cuid = NULL;
-  char *s;
   char custom[512], name2[128], buf[32], *moduleid, *n;
 
   url = htsmsg_get_str(item, "m3u-url");
@@ -1183,32 +1259,9 @@ iptv_auto_network_process_m3u_item(iptv_network_t *in,
   if (!http_args_empty(remove_args) && !iptv_auto_remove_url_args(&u, remove_args))
     url = url2 = u.raw;
 
-  /* remove requested arguments to ignore */
-  if (!http_args_empty(ignore_args) || ignore_path > 0) {
-    urlcopy(&u2, &u);
-    if (!http_args_empty(ignore_args)) {
-      http_arg_init(&args);
-      http_parse_args(&args, u2.query);
-      TAILQ_FOREACH(ra1, ignore_args, link)
-        for (ra2 = TAILQ_FIRST(&args); ra2; ra2 = ra2_next) {
-          ra2_next = TAILQ_NEXT(ra2, link);
-          if (strcmp(ra1->key, ra2->key) == 0)
-            http_arg_remove(&args, ra2);
-        }
-      free(u2.query);
-      u2.query = http_arg_get_query(&args);
-      http_arg_flush(&args);
-    }
-    if (ignore_path > 0 && u2.path) {
-      for (; ignore_path > 0; ignore_path--) {
-        s = strrchr(u2.path, '/');
-        if (s)
-          *s = '\0';
-      }
-    }
-    if (!urlrecompose(&u2))
-      url2 = u2.raw;
-  }
+  if (r18_comparison_url(&u, &u2, ignore_args, ignore_path))
+    goto end;
+  if (u2.raw) url2 = u2.raw;
 
 skip_url:
   if (last_url) {
@@ -1455,7 +1508,7 @@ iptv_auto_network_process_m3u(iptv_network_t *in, char *data,
 
   m = parse_m3u(data, in->in_ctx_charset, host_url);
   items = m ? htsmsg_get_list(m, "items") : NULL;
-  if (r18_validate_items(items, remove_args)) {
+  if (r18_validate_items(in, items, remove_args, ignore_args, ignore_path)) {
     if (m) htsmsg_destroy(m);
     tvherror(LS_IPTV, "R18 invalid playlist item; no mux changes applied");
     return -1;
