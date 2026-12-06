@@ -776,7 +776,7 @@ htsp_file_open(htsp_connection_t *htsp, const char *path, int fd, dvr_entry_t *d
 {
   struct stat st;
 
-  if (fd <= 0) {
+  if (fd < 0) {
     tvh_mutex_unlock(&global_lock);
     fd = tvh_open(path, O_RDONLY, 0);
     tvhdebug(LS_HTSP, "Opening file %s -- %s", path, fd < 0 ? strerror(errno) : "OK");
@@ -786,9 +786,18 @@ htsp_file_open(htsp_connection_t *htsp, const char *path, int fd, dvr_entry_t *d
   }
 
   htsp_file_t *hf = calloc(1, sizeof(htsp_file_t));
+  if (!hf) {
+    close(fd);
+    return htsp_error(htsp, N_("Not enough memory"));
+  }
   hf->hf_fd = fd;
   hf->hf_id = ++htsp->htsp_file_id;
   hf->hf_path = strdup(path);
+  if (!hf->hf_path) {
+    close(fd);
+    free(hf);
+    return htsp_error(htsp, N_("Not enough memory"));
+  }
   hf->hf_de_id = de ? idnode_get_short_uuid(&de->de_id) : 0;
 
   if (de) {
@@ -1662,6 +1671,41 @@ g3bd_htsp_usb_entry(dvr_entry_t *de)
   if (de->de_sched_state != DVR_COMPLETED) return 0;
   path = dvr_get_filename(de);
   return path && !strncmp(path, "/var/media/", 11);
+}
+
+/* Open the exact volume-verified recording and retain its descriptor.
+ * Do not validate a path and then reopen it by name. */
+static int
+r21_htsp_open_usb_file(const char *path, const char *expected)
+{
+  const char *slash;
+  char root[4096];
+  unsigned long mount_id = 0;
+  size_t n;
+  int rootfd, filefd = -1;
+
+  if (!path || strncmp(path, "/var/media/", 11) ||
+      !expected || strlen(expected) != 32)
+    return -1;
+  slash = strchr(path + 11, '/');
+  if (!slash || !slash[1]) return -1;
+  n = (size_t)(slash - path);
+  if (n >= sizeof(root)) return -1;
+  memcpy(root, path, n);
+  root[n] = '\0';
+  if (dvr_usb_storage_check_mount_identity(root, &mount_id) != 1)
+    return -1;
+  rootfd = dvr_usb_secure_open_root(root);
+  if (rootfd < 0) return -1;
+  if (!dvr_usb_secure_root_matches_id(rootfd, mount_id) ||
+      !dvr_usb_secure_root_is_current(rootfd, root) ||
+      dvr_usb_secure_recording_verify_at(rootfd, slash + 1, expected, &filefd) ||
+      !dvr_usb_secure_root_is_current(rootfd, root)) {
+    if (filefd >= 0) close(filefd);
+    filefd = -1;
+  }
+  close(rootfd);
+  return filefd;
 }
 
 static int
@@ -3137,7 +3181,18 @@ htsp_method_file_open(htsp_connection_t *htsp, htsmsg_t *in)
     if (filename == NULL)
       return htsp_error(htsp, N_("DVR schedule does not have a file yet"));
 
-    return htsp_file_open(htsp, filename, 0, de);
+    /* USB recordings must be opened on the original verified volume,
+     * even if a stale client still knows the DVR ID. */
+    htsmsg_field_t *last = htsmsg_field_last(de->de_files);
+    htsmsg_t *file = last ? htsmsg_field_get_map(last) : NULL;
+    const char *token = file ? htsmsg_get_str(file, "g3bd_usb_volume_id") : NULL;
+    int fd = -1;
+    if (token || !strncmp(filename, "/var/media/", 11)) {
+      fd = r21_htsp_open_usb_file(filename, token);
+      if (fd < 0)
+        return htsp_error(htsp, N_("Recording volume unavailable"));
+    }
+    return htsp_file_open(htsp, filename, fd, de);
 
   } else if ((s2 = tvh_strbegins(str, "imagecache/")) != NULL) {
     int r, fd = -1;
