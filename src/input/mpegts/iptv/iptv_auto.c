@@ -862,6 +862,49 @@ r11_url(const char *url, const http_arg_list_t *remove_args)
   return result;
 }
 
+/* R18: reject every malformed item before any mux/channel mutation.
+ * Use the same supported schemes and URL parsing rules as the importer.
+ * This is a validation barrier, not a transaction for allocation failures.
+ */
+static int
+r18_validate_items(htsmsg_t *items, const http_arg_list_t *remove_args)
+{
+  htsmsg_field_t *f;
+  size_t count = 0;
+  if (!items) return -1;
+  HTSMSG_FOREACH(f, items) {
+    htsmsg_t *item = htsmsg_field_get_map(f);
+    const char *url, *cuid;
+    url_t u;
+    int bad;
+    if (!item) return -1;
+    url = htsmsg_get_str(item, "m3u-url");
+    cuid = htsmsg_get_str(item, "CUID");
+    if (!url || !*url || (cuid && !g3an_valid_cuid(cuid)))
+      return -1;
+    if (!strncmp(url, "pipe://", 7)) {
+      if (!url[7]) return -1;
+    } else {
+      if (strncmp(url, "file://", 7) &&
+          strncmp(url, "http://", 7) &&
+          strncmp(url, "https://", 8) &&
+          strncmp(url, "rtsp://", 7) &&
+          strncmp(url, "rtsps://", 8) &&
+          strncmp(url, "udp://", 6) &&
+          strncmp(url, "rtp://", 6))
+        return -1;
+      urlinit(&u);
+      bad = urlparse(url, &u) || !u.host || !*u.host;
+      if (!bad && !http_args_empty(remove_args))
+        bad = iptv_auto_remove_url_args(&u, remove_args);
+      urlreset(&u);
+      if (bad) return -1;
+    }
+    count++;
+  }
+  return count ? 0 : -1;
+}
+
 static int
 r11_reconcile_cuids(iptv_network_t *in, htsmsg_t *items,
                     const http_arg_list_t *remove_args,
@@ -1411,7 +1454,12 @@ iptv_auto_network_process_m3u(iptv_network_t *in, char *data,
   size_t nplan = 0, i = 0;
 
   m = parse_m3u(data, in->in_ctx_charset, host_url);
-  items = htsmsg_get_list(m, "items");
+  items = m ? htsmsg_get_list(m, "items") : NULL;
+  if (r18_validate_items(items, remove_args)) {
+    if (m) htsmsg_destroy(m);
+    tvherror(LS_IPTV, "R18 invalid playlist item; no mux changes applied");
+    return -1;
+  }
   if (items)
     migration = r11_reconcile_cuids(in, items, remove_args, ignore_args,
                                     ignore_path, &plan, &nplan);
