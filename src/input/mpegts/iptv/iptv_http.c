@@ -20,6 +20,7 @@
 
 #include "tvheadend.h"
 #include "iptv_private.h"
+#include "iptv_stream_recovery.h"
 #include "http.h"
 #include "misc/m3u.h"
 #include "openssl/aes.h"
@@ -43,6 +44,12 @@ typedef struct http_priv {
   int            paused;
   int            finite_end;
   int            recovering;
+  iptv_stream_recovery_t *ts_recovery;
+  uint8_t        ts_partial[5 * IPTV_TS_SIZE];
+  size_t         ts_partial_len;
+  int            ts_aligned;
+  int            ts_candidate;
+  int            hls_seen;
   uint8_t        started;
   uint8_t        unpause;
   sbuf_t         m3u_sbuf;
@@ -238,6 +245,79 @@ iptv_http_kick_cb( void *aux )
   tvh_mutex_unlock(&iptv_lock);
 }
 
+/* Synchronous output, called only under iptv_lock. */
+static int
+iptv_http_ts_emit(void *opaque, const uint8_t *p)
+{
+  http_priv_t *hp = opaque;
+  sbuf_append(&hp->im->mm_iptv_buffer, p, IPTV_TS_SIZE);
+  return 0;
+}
+
+static void
+iptv_http_ts_free(http_priv_t *hp)
+{
+  if (hp->ts_recovery) {
+    iptv_recovery_destroy(hp->ts_recovery);
+    free(hp->ts_recovery);
+    hp->ts_recovery = NULL;
+  }
+}
+
+/* Only explicitly labelled MPEG-TS, with five aligned sync bytes, is
+ * eligible. Other media keeps the old byte path. Once protected, an
+ * incompatible new connection must not mix incompatible epochs. */
+static int
+iptv_http_ts_append(http_priv_t *hp, const uint8_t *p, size_t len)
+{
+  size_t n, i;
+  sbuf_t *sb = &hp->im->mm_iptv_buffer;
+
+  while (len) {
+    size_t need = hp->ts_aligned ? IPTV_TS_SIZE : sizeof(hp->ts_partial);
+    n = MIN(len, need - hp->ts_partial_len);
+    memcpy(hp->ts_partial + hp->ts_partial_len, p, n);
+    hp->ts_partial_len += n;
+    p += n;
+    len -= n;
+    if (hp->ts_partial_len < need)
+      continue;
+    if (!hp->ts_aligned) {
+      for (i = 0; i < need; i += IPTV_TS_SIZE)
+        if (hp->ts_partial[i] != 0x47)
+          break;
+      if (i != need) {
+        if (hp->ts_recovery)
+          return -1;
+        hp->ts_candidate = 0;
+        sbuf_append(sb, hp->ts_partial, need);
+        sbuf_append(sb, p, len);
+        hp->ts_partial_len = 0;
+        return 0;
+      }
+      if (!hp->ts_recovery) {
+        hp->ts_recovery = calloc(1, sizeof(*hp->ts_recovery));
+        if (!hp->ts_recovery ||
+            iptv_recovery_init(hp->ts_recovery, 4096, 1024,
+                               iptv_http_ts_emit, hp)) {
+          iptv_http_ts_free(hp);
+          hp->ts_candidate = 0;
+          sbuf_append(sb, hp->ts_partial, need);
+          sbuf_append(sb, p, len);
+          hp->ts_partial_len = 0;
+          return 0;
+        }
+      }
+      hp->ts_aligned = 1;
+    }
+    for (i = 0; i < need; i += IPTV_TS_SIZE)
+      if (iptv_recovery_feed(hp->ts_recovery, hp->ts_partial + i))
+        return -1;
+    hp->ts_partial_len = 0;
+  }
+  return 0;
+}
+
 /*
  * Connected
  */
@@ -268,6 +348,15 @@ iptv_http_header ( http_client_t *hc )
          strcasecmp(s, "application/x-mpegurl") == 0 ||
          strcasecmp(s, "application/apple.vnd.mpegurl") == 0 ||
          strcasecmp(s, "application/vnd.apple.mpegurl") == 0)) {
+      tvh_mutex_lock(&iptv_lock);
+      if (hp->ts_recovery && hp->ts_recovery->mode == IPTV_RECOVERY_ACTIVE) {
+        iptv_input_terminal(hp->mi, im, SM_CODE_NO_INPUT);
+        tvh_mutex_unlock(&iptv_lock);
+        return -1;
+      }
+      hp->hls_seen = 1;
+      hp->ts_candidate = 0;
+      tvh_mutex_unlock(&iptv_lock);
       if (hp->m3u_header > 10) {
         hp->m3u_header = 0;
         return 0;
@@ -283,6 +372,13 @@ iptv_http_header ( http_client_t *hc )
   hp->m3u_header = 0;
   hp->off = 0;
   tvh_mutex_lock(&iptv_lock);
+  hp->ts_candidate = !hp->hls_seen && s && !strcasecmp(s, "video/mp2t");
+  if (hp->ts_recovery && !hp->ts_candidate &&
+      hp->ts_recovery->mode == IPTV_RECOVERY_ACTIVE) {
+    iptv_input_terminal(hp->mi, im, SM_CODE_NO_INPUT);
+    tvh_mutex_unlock(&iptv_lock);
+    return -1;
+  }
   iptv_input_recv_flush(im);
   tvh_mutex_unlock(&iptv_lock);
 
@@ -299,6 +395,7 @@ iptv_http_data
   http_priv_t *hp = hc->hc_aux;
   iptv_mux_t *im;
   int pause = 0, off, rem;
+  size_t before, delivered;
   sbuf_t *sb;
 
   if (hp == NULL || atomic_get(&hp->shutdown) || hp->im == NULL ||
@@ -323,6 +420,7 @@ iptv_http_data
     return 0;
   }
   sb = &im->mm_iptv_buffer;
+  before = sb->sb_ptr;
   if (hp->hls_encrypted) {
     off = sb->sb_ptr;
     if (hp->hls_aes128.tmp_len + len >= AES_BLOCK_SIZE) {
@@ -349,19 +447,27 @@ iptv_http_data
     len = sb->sb_ptr - off;
     assert((len % 16) == 0);
     iptv_http_data_aes128(hp, sb, off);
+  } else if (hp->ts_candidate) {
+    if (iptv_http_ts_append(hp, buf, len)) {
+      tvhinfo(LS_IPTV, "HTTP TS recovery: incompatible stream or buffer limit");
+      iptv_input_terminal(hp->mi, im, SM_CODE_NO_INPUT);
+      tvh_mutex_unlock(&iptv_lock);
+      return -1;
+    }
   } else {
     sbuf_append(sb, buf, len);
   }
+  delivered = sb->sb_ptr - before;
   hp->off += len;
 
   if (len > 0) {
     hp->last_media = mclk();
-    if (hp->recovering) {
+    if (hp->recovering && delivered) {
       hp->recovering = 0;
       hp->recovery_until = 0;
       tvhinfo(LS_IPTV, "R19 recovery data received");
     }
-    if (iptv_input_recv_packets(im, len) == 1)
+    if (delivered && iptv_input_recv_packets(im, delivered) == 1)
       pause = hc->hc_pause = 1;
   }
 
@@ -628,6 +734,7 @@ iptv_http_free( http_priv_t *hp )
   free(hp->hls_url_after_key);
   free(hp->hls_key_url);
   free(hp->host_url);
+  iptv_http_ts_free(hp);
   free(hp);
 }
 
@@ -724,6 +831,16 @@ r19_recovery_tick(void *aux)
     hp->hls_aes128.tmp_len = 0;
     hp->hls_segment_pending = 0;
     hp->off = 0;
+    hp->ts_partial_len = 0;
+    hp->ts_aligned = hp->ts_candidate = 0;
+    if (hp->ts_recovery) {
+      if (iptv_recovery_boundary(hp->ts_recovery)) {
+        iptv_input_terminal(hp->mi, im, SM_CODE_NO_INPUT);
+        goto done;
+      }
+      tvhinfo(LS_IPTV, "HTTP TS recovery: discarded packets=%"PRIu64,
+              hp->ts_recovery->queue.dropped);
+    }
     iptv_input_recv_flush(im);
     sbuf_reset(&im->mm_iptv_buffer, IPTV_BUF_SIZE);
     im->im_pcr = PTS_UNSET;
