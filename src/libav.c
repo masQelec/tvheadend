@@ -13,12 +13,14 @@ libav_log_callback(void *ptr, int level, const char *fmt, va_list vl)
   int severity = LOG_TVH_NOTIFY;
   const char *class_name;
   const char *message = "library diagnostic (details withheld)";
+  int safe_numeric = 0;
+  int http_status = 0;
+  int have_http_status = 0;
 
   /* FFmpeg's format arguments can include arbitrary network paths,
    * userinfo, headers and server responses, including on worker threads
    * created by FFmpeg itself. Do not render untrusted format arguments.
    * Keep explicitly reviewed, constant diagnostics only. */
-  (void)vl;
   if (!fmt || !*fmt || level == AV_LOG_QUIET ||
       (level > AV_LOG_INFO && !(tvhlog_options & TVHLOG_OPT_LIBAV)))
     return;
@@ -36,8 +38,25 @@ libav_log_callback(void *ptr, int level, const char *fmt, va_list vl)
   } else if (strcmp(class_name, "AVCodecContext") == 0) {
     if (strcmp(fmt, "forced frame type (%d) at %d was changed to frame type (%d)\n") == 0) {
       level = AV_LOG_TRACE;
-      message = "forced frame type changed";
+      safe_numeric = 1;
     }
+  }
+
+  /* Exact templates reviewed against FFmpeg 6.1 source. Numeric-only
+   * arguments cannot expose network strings; never forward %s fields. */
+  if (strcmp(fmt, "non-existing PPS %u referenced\n") == 0 ||
+      strcmp(fmt, "error while decoding MB %d %d\n") == 0 ||
+      strcmp(fmt, "Continuity check failed for pid %d expected %d got %d\n") == 0 ||
+      strcmp(fmt, "Stream ends prematurely at %"PRIu64", should be %"PRIu64"\n") == 0) {
+    safe_numeric = 1;
+  } else if (strcmp(fmt, "decode_slice_header error\n") == 0) {
+    message = "decode_slice_header error";
+  } else if (strcmp(fmt, "HTTP error %d %s\n") == 0) {
+    va_list ap;
+    va_copy(ap, vl);
+    http_status = va_arg(ap, int);
+    va_end(ap);
+    have_http_status = 1;
   }
 
   switch(level) {
@@ -69,8 +88,17 @@ libav_log_callback(void *ptr, int level, const char *fmt, va_list vl)
     break;
   }
   /* The class name can also be supplied by an AVClass item callback.
-   * Neither the class name nor the original format text is logged. */
-  tvhlog(severity, LS_LIBAV, "%s", message);
+   * Never log it. Only exact reviewed numeric formats are forwarded. */
+  if (safe_numeric) {
+    va_list ap;
+    va_copy(ap, vl);
+    tvhlogv(__FILE__, __LINE__, severity, LS_LIBAV, fmt, &ap);
+    va_end(ap);
+  } else if (have_http_status) {
+    tvhlog(severity, LS_LIBAV, "HTTP error %d (reason withheld)", http_status);
+  } else {
+    tvhlog(severity, LS_LIBAV, "%s", message);
+  }
 }
 
 /**
