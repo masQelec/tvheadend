@@ -649,6 +649,7 @@ static inline dvr_entry_t *dvr_entry_find_by_uuid(const char *uuid)
 dvr_entry_t *dvr_entry_find_by_event_fuzzy(epg_broadcast_t *e);
 
 const char *dvr_get_filename(dvr_entry_t *de);
+FILE *dvr_recording_sidecar_open(dvr_entry_t *de, const char *path, int create);
 
 int64_t dvr_get_filesize(dvr_entry_t *de, int flags);
 

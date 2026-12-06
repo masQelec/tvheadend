@@ -3103,6 +3103,81 @@ void dvr_event_running(epg_broadcast_t *e, epg_running_t running)
  * TODO - Investigate writing the start marker when the recording passes the epg start point
  *        This could be handy when chase-playing a recording-in-progress.
  */
+/* Open only a sibling sidecar of the last registered recording. For
+ * removable media both the recording and sidecar must belong to the
+ * original verified volume; never recreate a marker during lookup.
+ * A new sidecar is created exclusively, not truncated on collision. */
+FILE *
+dvr_recording_sidecar_open(dvr_entry_t *de, const char *path, int create)
+{
+  htsmsg_field_t *last = htsmsg_field_last(de->de_files);
+  htsmsg_t *m = last ? htsmsg_field_get_map(last) : NULL;
+  const char *filename = m ? htsmsg_get_str(m, "filename") : NULL;
+  const char *token = m ? htsmsg_get_str(m, "g3bd_usb_volume_id") : NULL;
+  const char *slash, *dot, *ext;
+  char root[PATH_MAX], actual[33];
+  size_t len, stem;
+  unsigned long id = 0;
+  int rootfd, recording_fd = -1, fd = -1;
+  FILE *fp = NULL;
+
+  if (!filename || !path)
+    return NULL;
+  if (!token && strncmp(filename, "/var/media/", 11))
+    return tvh_fopen(path, create ? "w" : "r");
+  if (!token || strncmp(filename, "/var/media/", 11))
+    return NULL;
+  slash = strchr(filename + 11, '/');
+  dot = strrchr(filename, '.');
+  if (!slash || !dot || dot <= strrchr(filename, '/'))
+    return NULL;
+  stem = dot - filename + 1;
+  if (strncmp(path, filename, stem))
+    return NULL;
+  ext = path + stem;
+  if (strcmp(ext, "sm") && strcmp(ext, "edl") && strcmp(ext, "txt"))
+    return NULL;
+  if (create && strcmp(ext, "sm"))
+    return NULL;
+  len = slash - filename;
+  if (len >= sizeof(root))
+    return NULL;
+  memcpy(root, filename, len);
+  root[len] = 0;
+
+  if (dvr_usb_storage_check_mount_identity(root, &id) != 1)
+    return NULL;
+  rootfd = dvr_usb_secure_open_root(root);
+  if (rootfd < 0)
+    return NULL;
+  if (!dvr_usb_secure_root_matches_id(rootfd, id) ||
+      dvr_usb_secure_recording_verify_at(rootfd, slash + 1, token, &recording_fd) ||
+      !dvr_usb_secure_root_is_current(rootfd, root))
+    goto done;
+
+  if (create)
+    fd = dvr_usb_secure_open_at(rootfd, path + len + 1,
+          de->de_config->dvr_muxcnf.m_directory_permissions,
+          de->de_config->dvr_muxcnf.m_file_permissions);
+  else if (dvr_usb_secure_recording_verify_at(rootfd, path + len + 1, token, &fd))
+    goto done;
+  if (fd < 0 ||
+      dvr_usb_secure_volume_token_read(rootfd, actual) ||
+      strcmp(actual, token) ||
+      !dvr_usb_secure_root_is_current(rootfd, root))
+    goto done;
+  fp = fdopen(fd, create ? "w" : "r");
+  if (fp)
+    fd = -1;
+done:
+  if (fd >= 0)
+    close(fd);
+  if (recording_fd >= 0)
+    close(recording_fd);
+  close(rootfd);
+  return fp;
+}
+
 void
 dvr_create_recording_scene_markers(dvr_entry_t *de)
 {
@@ -3169,7 +3244,7 @@ dvr_create_recording_scene_markers(dvr_entry_t *de)
   //                         ^                     ^
   //                    scene marker          scene marker
   
-  if(de->de_start && de->de_stop && filecount == 1)
+  if(filename && de->de_start && de->de_stop && filecount == 1)
   {
     //Build a temporary file name for the SM file.
     temp_len = strlen(filename);
@@ -3223,7 +3298,7 @@ dvr_create_recording_scene_markers(dvr_entry_t *de)
     {
 
       //Open the SM file.
-      if (!(sm_file = tvh_fopen(temp_filename, "w")))
+      if (!(sm_file = dvr_recording_sidecar_open(de, temp_filename, 1)))
       {
         tvherror(LS_DVR, "Unable to create sm file '%s'.", temp_filename);
         free(temp_filename);
@@ -3536,7 +3611,7 @@ dvr_entry_class_save(idnode_t *self, char *filename, size_t fsize)
   htsmsg_t *m = htsmsg_create_map(), *e, *l, *c, *info;
   htsmsg_field_t *f;
   char ubuf[UUID_HEX_SIZE];
-  const char *filename2;
+  const char *filename2, *usb_token;
   int64_t s64;
 
   idnode_save(&de->de_id, m);
@@ -3551,6 +3626,13 @@ dvr_entry_class_save(idnode_t *self, char *filename, size_t fsize)
         if (filename2) {
           c = htsmsg_create_map();
           htsmsg_add_str(c, "filename", filename2);
+          /* Preserve the original volume identity verbatim. Never infer
+           * it from whichever device happens to be mounted at save time. */
+          usb_token = htsmsg_get_str(e, "g3bd_usb_volume_id");
+          if (usb_token)
+            htsmsg_add_str(c, "g3bd_usb_volume_id", usb_token);
+          if (htsmsg_get_u32_or_default(e, "g3bd_file_open", 0) == 1)
+            htsmsg_add_u32(c, "g3bd_file_open", 1);
           if (info)
             htsmsg_add_msg(c, "info", htsmsg_copy(info));
           if (!htsmsg_get_s64(e, "start", &s64))
@@ -5791,6 +5873,12 @@ dvr_entry_file_moved(const char *src, const char *dst)
       if ((m = htsmsg_field_get_map(f)) != NULL) {
         filename = htsmsg_get_str(m, "filename");
         if (filename && strcmp(filename, src) == 0) {
+          /* Path-only external move notification cannot prove volume
+           * identity. Never rebind removable recording metadata. */
+          if (htsmsg_get_str(m, "g3bd_usb_volume_id") ||
+              !strncmp(filename, "/var/media/", 11) ||
+              !strncmp(dst, "/var/media/", 11))
+            continue;
           htsmsg_set_str(m, "filename", dst);
           dvr_vfs_refresh_entry(de);
           r = 0;
@@ -5807,6 +5895,35 @@ dvr_entry_file_moved(const char *src, const char *dst)
 /**
  *
  */
+/* A persisted open-file marker can only be consumed during startup.
+ * Keep the original file and its timestamps, and remember the gap even
+ * if a new recording session subsequently clears de_last_error. */
+static int
+dvr_entry_recover_open_files(dvr_entry_t *de)
+{
+  htsmsg_field_t *f;
+  htsmsg_t *m;
+  int interrupted = 0;
+
+  if (!de->de_files)
+    return 0;
+  HTSMSG_FOREACH(f, de->de_files) {
+    m = htsmsg_field_get_map(f);
+    if (!m || htsmsg_get_u32_or_default(m, "g3bd_file_open", 0) != 1)
+      continue;
+    htsmsg_delete_field(m, "g3bd_file_open");
+    interrupted = 1;
+  }
+  if (interrupted) {
+    if (de->de_input_gaps < UINT32_MAX)
+      de->de_input_gaps++;
+    if (de->de_last_error == SM_CODE_OK)
+      de->de_last_error = SM_CODE_DATA_TIMEOUT;
+    tvhwarn(LS_DVR, "DVR startup: interrupted recording file retained");
+  }
+  return interrupted;
+}
+
 void
 dvr_entry_init(void)
 {
@@ -5849,7 +5966,13 @@ dvr_entry_init(void)
   htsmsg_destroy(rere);
   /* update the entry timers, call rerecord */
   for (de1 = LIST_FIRST(&dvrentries); de1; de1 = de2) {
+    int interrupted;
     de2 = LIST_NEXT(de1, de_global_link);
+    interrupted = dvr_entry_recover_open_files(de1);
+    /* Queue the recovered metadata before timer reconstruction, which
+     * may complete or replace this entry through the rerecord policy. */
+    if (interrupted)
+      idnode_changed(&de1->de_id);
     dvr_entry_set_timer(de1);
   }
 

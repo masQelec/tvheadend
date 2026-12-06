@@ -85,6 +85,57 @@ dvr_vfs_find1(dvr_vfs_t *old, htsmsg_t *m)
 /*
  *
  */
+/* Read USB accounting from the verified file descriptor, never from
+ * a potentially recycled mount pathname. Legacy unmarked USB records
+ * remain visible but are not attributed to an unverified filesystem. */
+static int
+dvr_vfs_recording_stat(const char *filename, htsmsg_t *m,
+                       struct stat *st, tvh_fsid_t *fsid)
+{
+  const char *token = htsmsg_get_str(m, "g3bd_usb_volume_id");
+  const char *slash;
+  char root[PATH_MAX];
+  size_t len;
+  unsigned long mount_id = 0;
+  int rootfd, fd = -1, rc = -1;
+  struct statvfs sv;
+  tvh_fsid_t pathid;
+  struct stat pathst;
+
+  if (!filename)
+    return -1;
+  if (!token && strncmp(filename, "/var/media/", 11))
+    return stat(filename, st) || tvh_vfs_fsid_build(filename, NULL, fsid) ? -1 : 0;
+
+  if (!token || strncmp(filename, "/var/media/", 11) ||
+      !(slash = strchr(filename + 11, '/')) || !slash[1])
+    return -1;
+  len = slash - filename;
+  if (len >= sizeof(root))
+    return -1;
+  memcpy(root, filename, len);
+  root[len] = 0;
+  if (dvr_usb_storage_check_mount_identity(root, &mount_id) != 1)
+    return -1;
+  rootfd = dvr_usb_secure_open_root(root);
+  if (rootfd < 0)
+    return -1;
+  if (dvr_usb_secure_root_matches_id(rootfd, mount_id) &&
+      dvr_usb_secure_recording_verify_at(rootfd, slash + 1, token, &fd) == 0 &&
+      !fstat(fd, st) && !fstatvfs(fd, &sv) &&
+      !tvh_vfs_fsid_build(root, NULL, &pathid) &&
+      !stat(root, &pathst) && pathst.st_dev == st->st_dev &&
+      tvh_fsid(sv.f_fsid) == pathid.fsid &&
+      dvr_usb_secure_root_is_current(rootfd, root)) {
+    *fsid = pathid;
+    rc = 0;
+  }
+  if (fd >= 0)
+    close(fd);
+  close(rootfd);
+  return rc;
+}
+
 void
 dvr_vfs_refresh_entry(dvr_entry_t *de)
 {
@@ -107,12 +158,10 @@ dvr_vfs_refresh_entry(dvr_entry_t *de)
         vfs->used_size = size <= vfs->used_size ? vfs->used_size - size : 0;
       }
       filename = htsmsg_get_str(m, "filename");
-      if (filename == NULL || stat(filename, &st) < 0) {
-        tvherror(LS_DVR, "unable to stat file '%s': %s", filename, strerror(errno));
+      if (dvr_vfs_recording_stat(filename, m, &st, &fsid))
         goto rem;
-      }
-      if (tvh_vfs_fsid_build(filename, NULL, &fsid))
-        goto rem;
+      htsmsg_delete_field(m, "fsid");
+      htsmsg_delete_field(m, "fsid0");
       vfs = dvr_vfs_find(vfs, &fsid);
       if (vfs && st.st_size >= 0) {
         if (fsid.fsid != 0)
@@ -124,6 +173,7 @@ dvr_vfs_refresh_entry(dvr_entry_t *de)
       } else {
 rem:
         htsmsg_delete_field(m, "fsid");
+        htsmsg_delete_field(m, "fsid0");
         htsmsg_delete_field(m, "size");
       }
     }
@@ -149,6 +199,7 @@ dvr_vfs_remove_entry(dvr_entry_t *de)
         vfs->used_size = size <= vfs->used_size ? vfs->used_size - size : 0;
       }
       htsmsg_delete_field(m, "fsid");
+      htsmsg_delete_field(m, "fsid0");
       htsmsg_delete_field(m, "size");
     }
 }
@@ -161,6 +212,7 @@ dvr_vfs_update_filename(const char *filename, htsmsg_t *fdata)
 {
   dvr_vfs_t *vfs;
   struct stat st;
+  tvh_fsid_t fsid;
   int64_t size;
 
   if (filename == NULL || fdata == NULL)
@@ -169,13 +221,15 @@ dvr_vfs_update_filename(const char *filename, htsmsg_t *fdata)
   if (vfs) {
     size = htsmsg_get_s64_or_default(fdata, "size", 0);
     vfs->used_size = size <= vfs->used_size ? vfs->used_size - size : 0;
-    if (stat(filename, &st) >= 0 && st.st_size >= 0) {
+    if (!dvr_vfs_recording_stat(filename, fdata, &st, &fsid) &&
+        tvh_vfs_fsid_match(&vfs->fsid, &fsid) && st.st_size >= 0) {
       htsmsg_set_s64(fdata, "size", st.st_size);
       vfs->used_size += st.st_size;
       return st.st_size;
     }
   }
   htsmsg_delete_field(fdata, "fsid");
+  htsmsg_delete_field(fdata, "fsid0");
   htsmsg_delete_field(fdata, "size");
   return -1;
 }
@@ -527,65 +581,112 @@ checking:
 /**
  *
  */
+/* Report the destination eligible for the next recording under the
+ * default DVR profile, not the sum of all mounted filesystems.
+ * Never create a volume token or invoke recording cleanup here.
+ * Hold global_lock while selecting and reading DVR accounting. */
+static int
+dvr_get_usb_disk_space(dvr_config_t *cfg, struct statvfs *diskdata,
+                       tvh_fsid_t *fsid)
+{
+  char path[PATH_MAX];
+  unsigned long expected = 0, current = 0;
+  struct statvfs pinned;
+  int fd, ok = 0;
+  dvr_vfs_t *dvfs;
+
+  lock_assert(&global_lock);
+  if (!cfg || !cfg->dvr_enabled ||
+      dvr_usb_storage_detect_identity(path, sizeof(path), &expected) != 1 ||
+      !dvr_vfs_rec_start_check_path(cfg, path))
+    return -1;
+
+  fd = dvr_usb_secure_open_root(path);
+  if (fd < 0)
+    return -1;
+  if (dvr_usb_secure_root_matches_id(fd, expected) &&
+      dvr_usb_secure_root_is_current(fd, path) &&
+      !fstatvfs(fd, &pinned) &&
+      !(pinned.f_flag & ST_RDONLY) &&
+      (uint64_t)pinned.f_bavail * pinned.f_frsize >= 1024ULL * 1024 * 1024 &&
+      (int64_t)pinned.f_bavail * pinned.f_frsize >= MIB(cfg->dvr_cleanup_threshold_free) &&
+      !tvh_vfs_fsid_build(path, diskdata, fsid) &&
+      tvh_fsid(diskdata->f_fsid) == tvh_fsid(pinned.f_fsid) &&
+      dvr_usb_storage_check_mount_identity(path, &current) == 1 &&
+      expected == current &&
+      dvr_usb_secure_root_is_current(fd, path)) {
+    /* Re-evaluate the accounting threshold against the verified volume,
+     * not the path observed before opening it. */
+    dvfs = dvr_vfs_find(NULL, fsid);
+    if (!cfg->dvr_cleanup_threshold_used ||
+        (dvfs && dvfs->used_size <= MIB(cfg->dvr_cleanup_threshold_used))) {
+      *diskdata = pinned;
+      ok = 1;
+    }
+  }
+  close(fd);
+  return ok ? 0 : -1;
+}
+
 static void
-dvr_get_disk_space_update(const char *path, int locked)
+dvr_get_disk_space_update(int locked)
 {
   struct statvfs diskdata;
+  dvr_config_t *cfg;
   dvr_vfs_t *dvfs;
   tvh_fsid_t fsid;
-
-  if (tvh_vfs_fsid_build(path, &diskdata, &fsid))
-    return;
+  int64_t bfree = 0, btotal = 0, bused = 0;
 
   if (!locked)
     tvh_mutex_lock(&global_lock);
-  dvfs = dvr_vfs_find(NULL, &fsid);
+
+  cfg = dvr_config_find_by_name_default(NULL);
+  if (cfg &&
+      (!dvr_get_usb_disk_space(cfg, &diskdata, &fsid) ||
+       (cfg->dvr_storage && cfg->dvr_storage[0] &&
+        !tvh_vfs_fsid_build(cfg->dvr_storage, &diskdata, &fsid)))) {
+    dvfs = dvr_vfs_find(NULL, &fsid);
+    bfree = diskdata.f_frsize * (int64_t)diskdata.f_bavail;
+    btotal = diskdata.f_frsize * (int64_t)diskdata.f_blocks;
+    bused = dvfs ? dvfs->used_size : 0;
+  }
+
+  /* Publish all three values together. Invalidate an unavailable path
+   * instead of retaining statistics from an earlier mounted volume. */
+  tvh_mutex_lock(&dvr_disk_space_mutex);
+  dvr_bfree = bfree;
+  dvr_btotal = btotal;
+  dvr_bused = bused;
+  tvh_mutex_unlock(&dvr_disk_space_mutex);
+
   if (!locked)
     tvh_mutex_unlock(&global_lock);
-
-  tvh_mutex_lock(&dvr_disk_space_mutex);
-  dvr_bfree = diskdata.f_frsize * (int64_t)diskdata.f_bavail;
-  dvr_btotal = diskdata.f_frsize * (int64_t)diskdata.f_blocks;
-  dvr_bused = dvfs ? dvfs->used_size : 0;
-  tvh_mutex_unlock(&dvr_disk_space_mutex);
 }
 
-/**
- *
- */
 static void
 dvr_get_disk_space_tcb(void *opaque, int dearmed)
 {
   if (!dearmed) {
     htsmsg_t *m = htsmsg_create_map();
 
-    /* update disk space from default dvr config */
-    dvr_get_disk_space_update((char *)opaque, 0);
+    dvr_get_disk_space_update(0);
+    tvh_mutex_lock(&dvr_disk_space_mutex);
     htsmsg_add_s64(m, "freediskspace", dvr_bfree);
     htsmsg_add_s64(m, "useddiskspace", dvr_bused);
     htsmsg_add_s64(m, "totaldiskspace", dvr_btotal);
+    tvh_mutex_unlock(&dvr_disk_space_mutex);
     notify_by_msg("diskspaceUpdate", m, 0, 0);
 
-    /* check free disk space for each dvr config and start cleanup if needed */
+    /* Preserve the existing cleanup policy, independent of reporting. */
     dvr_disk_space_check();
   }
-
-  free(opaque);
 }
 
 static void
 dvr_get_disk_space_cb(void *aux)
 {
-  dvr_config_t *cfg;
-  char *path;
-
   lock_assert(&global_lock);
-
-  cfg = dvr_config_find_by_name_default(NULL);
-  if (cfg->dvr_storage && cfg->dvr_storage[0]) {
-    path = strdup(cfg->dvr_storage);
-    tasklet_arm(&dvr_disk_space_tasklet, dvr_get_disk_space_tcb, path);
-  }
+  tasklet_arm(&dvr_disk_space_tasklet, dvr_get_disk_space_tcb, NULL);
   mtimer_arm_rel(&dvr_disk_space_timer, dvr_get_disk_space_cb, NULL, sec2mono(15));
 }
 
@@ -687,9 +788,8 @@ dvr_disk_space_boot(void)
 void
 dvr_disk_space_init(void)
 {
-  dvr_config_t *cfg = dvr_config_find_by_name_default(NULL);
   tvh_mutex_init(&dvr_disk_space_mutex, NULL);
-  dvr_get_disk_space_update(cfg->dvr_storage, 1);
+  dvr_get_disk_space_update(1);
   mtimer_arm_rel(&dvr_disk_space_timer, dvr_get_disk_space_cb, NULL, sec2mono(5));
 }
 
@@ -720,7 +820,7 @@ dvr_get_disk_space(int64_t *bfree, int64_t *bused, int64_t *btotal)
   int res = 0;
 
   tvh_mutex_lock(&dvr_disk_space_mutex);
-  if (dvr_bfree || dvr_btotal) {
+  if (dvr_btotal > 0) {
     *bfree = dvr_bfree;
     *bused = dvr_bused;
     *btotal = dvr_btotal;

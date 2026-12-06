@@ -138,14 +138,14 @@ dvr_parse_comskip
  */
 static int
 dvr_parse_file
-  ( const char *path, dvr_cutpoint_list_t *cut_list, void *p )
+  ( dvr_entry_t *de, const char *path, dvr_cutpoint_list_t *cut_list, void *p )
 {
   int line_count = 0, valid_lines = -1;
   int (*parse) (const char *line, dvr_cutpoint_t *cp, float *framerate) = p;
   dvr_cutpoint_t *cp = NULL;
   float frate = 0.0;
   char line[DVR_MAX_CUTPOINT_LINE];
-  FILE *file = tvh_fopen(path, "r");
+  FILE *file = dvr_recording_sidecar_open(de, path, 0);
 
   if (file == NULL)
     return -1;
@@ -198,7 +198,7 @@ done:
 
 static struct {
   const char *ext;
-  int        (*parse) (const char *path, dvr_cutpoint_list_t *, void *);
+  int        (*parse) (dvr_entry_t *, const char *path, dvr_cutpoint_list_t *, void *);
   void       *opaque;
   int        merge;  //Allow merging.  If this parser has data, do not stop there.
 } dvr_cutpoint_parsers[] = {
@@ -262,12 +262,8 @@ dvr_get_cutpoint_list (dvr_entry_t *de)
     /* Add extension */
     strcpy(sptr+1, dvr_cutpoint_parsers[i].ext);
 
-    /* Check file exists (and readable) */
-    if (access(path, R_OK))
-      continue;
-
     /* Try parsing */
-    if (dvr_cutpoint_parsers[i].parse(path, cuts,
+    if (dvr_cutpoint_parsers[i].parse(de, path, cuts,
                                       dvr_cutpoint_parsers[i].opaque) != -1)
     {
       found_count++;
@@ -311,6 +307,10 @@ dvr_cutpoint_delete_files (const char *s)
 {
   char *path, *dot;
   int i;
+
+  /* No pathname-only removal of removable-media sidecars. */
+  if (!s || !strncmp(s, "/var/media/", 11))
+    return;
 
   // TODO: harcoded 3 for max extension, plus 1 for . and one for termination
   path = alloca(strlen(s) + 5);
