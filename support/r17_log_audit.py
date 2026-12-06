@@ -92,8 +92,13 @@ def audit(manifest, directory):
             used.add(marker.lower())
         if any(not isinstance(x, str) or not x.strip() for x in evidence):
             raise ValueError("invalid diagnostic evidence")
+    # Deferred callbacks may leak credentials from an earlier scenario.
+    all_markers = [m for name in sorted(REQUIRED)
+                   for m in manifest[name]["markers"]]
+    for name in sorted(REQUIRED):
+        evidence = manifest[name]["evidence"]
         data = (directory / (name + ".log")).read_bytes()
-        leaks = sum(marker_present(marker, data) for marker in markers)
+        leaks = sum(marker_present(marker, data) for marker in all_markers)
         missing = sum(x.encode() not in data for x in evidence)
         passed = bool(data) and not leaks and not missing
         failures += not passed
