@@ -9,6 +9,8 @@ The driver must independently verify actual requests and positive behavior.
 Never use real credentials in this manifest.
 """
 import argparse
+import base64
+import binascii
 import json
 import re
 import sys
@@ -44,11 +46,23 @@ def audit(manifest, directory):
             raise ValueError("invalid diagnostic evidence")
         data = (directory / (name + ".log")).read_bytes()
         lower = data.lower()
-        # Detect literal and hex-dump forms; do not print secret or log lines.
+        # Also scan decoded Basic/base64 tokens and contiguous hex dumps.
+        # Decode complete candidate tokens rather than encoding the marker
+        # alone: Basic credentials prepend a username and colon.
+        decoded = []
+        for token in re.findall(rb"[A-Za-z0-9+/_-]{16,}={0,2}", data):
+            try:
+                decoded.append(base64.b64decode(
+                    token + b"=" * (-len(token) % 4),
+                    altchars=b"-_", validate=True
+                ).lower())
+            except (ValueError, binascii.Error):
+                pass
         compact = re.sub(rb"[^0-9a-f]", b"", lower)
         leaks = sum(
             marker.lower().encode() in lower
             or marker.encode().hex().encode() in compact
+            or any(marker.lower().encode() in item for item in decoded)
             for marker in markers
         )
         missing = sum(x.encode() not in data for x in evidence)
