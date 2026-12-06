@@ -3609,11 +3609,11 @@ readmsg:
     }
 
     if((method = htsmsg_get_str(m, "method")) != NULL) {
-      tvhtrace(LS_HTSP, "%s - method %s", htsp->htsp_logname, method);
       if (tvhtrace_enabled())
         htsp_trace(htsp, LS_HTSP_REQ, "request", m);
       for(i = 0; i < NUM_METHODS; i++) {
         if(!strcmp(method, htsp_methods[i].name)) {
+          tvhtrace(LS_HTSP, "%s - method %s", htsp->htsp_logname, htsp_methods[i].name);
 
           if((htsp->htsp_granted_access->aa_rights &
               htsp_methods[i].privmask) !=
