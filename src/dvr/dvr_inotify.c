@@ -89,6 +89,17 @@ void dvr_inotify_done ( void )
 /**
  *
  */
+/* A pathname event is not evidence of removable-volume identity.
+ * Keep USB metadata until an explicit, verified DVR operation succeeds. */
+static int
+dvr_inotify_usb_protected(htsmsg_t *m)
+{
+  const char *filename = htsmsg_get_str(m, "filename");
+  const char *token = htsmsg_get_str(m, "g3bd_usb_volume_id");
+  return token != NULL ||
+         (filename && !strncmp(filename, "/var/media/", 11));
+}
+
 static int dvr_inotify_exists ( dvr_inotify_entry_t *die, dvr_entry_t *de )
 {
   dvr_inotify_filename_t *dif;
@@ -111,7 +122,7 @@ static void dvr_inotify_add_one ( dvr_entry_t *de, htsmsg_t *m )
   int fd = atomic_get(&_inot_fd);
 
   filename = htsmsg_get_str(m, "filename");
-  if (filename == NULL || fd < 0)
+  if (filename == NULL || fd < 0 || dvr_inotify_usb_protected(m))
     return;
 
   /* Since filename might be inside a symlinked directory
@@ -258,7 +269,7 @@ _dvr_inotify_moved
     HTSMSG_FOREACH(f, de->de_files)
       if ((m = htsmsg_field_get_map(f)) != NULL) {
         filename = htsmsg_get_str(m, "filename");
-        if (!filename)
+        if (!filename || dvr_inotify_usb_protected(m))
           continue;
 
         /* Simple case of names match */
