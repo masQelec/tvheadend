@@ -212,6 +212,8 @@ struct iptv_mux
 iptv_mux_t* iptv_mux_create0
   ( iptv_network_t *in, const char *uuid, htsmsg_t *conf );
 
+mpegts_mux_t *iptv_mux_post_create(iptv_mux_t *im);
+
 struct iptv_service
 {
   mpegts_service_t;

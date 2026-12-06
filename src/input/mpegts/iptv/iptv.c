@@ -1058,7 +1058,7 @@ iptv_network_create_mux2
   ( mpegts_network_t *mn, htsmsg_t *conf )
 {
   iptv_mux_t *im = iptv_mux_create0((iptv_network_t*)mn, NULL, conf);
-  return mpegts_mux_post_create((mpegts_mux_t *)im);
+  return iptv_mux_post_create(im);
 }
 
 static void
@@ -1141,7 +1141,7 @@ iptv_network_create0
       if (!(e = htsmsg_get_map_by_field(f)))  continue;
       if (!(e = htsmsg_get_map(e, "config"))) continue;
       im = iptv_mux_create0(in, htsmsg_field_name(f), e);
-      mpegts_mux_post_create((mpegts_mux_t *)im);
+      iptv_mux_post_create(im);
     }
     htsmsg_destroy(c);
   }

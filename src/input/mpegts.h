@@ -904,6 +904,7 @@ mpegts_mux_t *mpegts_mux_create0
                      mn, onid, tsid, conf)
 
 mpegts_mux_t *mpegts_mux_post_create(mpegts_mux_t *mm);
+mpegts_mux_t *mpegts_mux_post_create_ex(mpegts_mux_t *mm, int skip_initial);
 
 static inline mpegts_mux_t *mpegts_mux_find0(tvh_uuid_t *uuid)
   { return idnode_find0(uuid, &mpegts_mux_class, NULL); }

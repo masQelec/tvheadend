@@ -1272,7 +1272,7 @@ mpegts_mux_create0
 }
 
 mpegts_mux_t *
-mpegts_mux_post_create ( mpegts_mux_t *mm )
+mpegts_mux_post_create_ex ( mpegts_mux_t *mm, int skip_initial )
 {
   mpegts_network_t *mn;
 
@@ -1287,7 +1287,7 @@ mpegts_mux_post_create ( mpegts_mux_t *mm )
   tvhtrace(LS_MPEGTS, "%s - created", mm->mm_nicename);
 
   /* Initial scan */
-  if (mm->mm_scan_result == MM_SCAN_NONE || !mn->mn_skipinitscan)
+  if (!skip_initial && (mm->mm_scan_result == MM_SCAN_NONE || !mn->mn_skipinitscan))
     mpegts_network_scan_queue_add(mm, SUBSCRIPTION_PRIO_SCAN_INIT,
                                   SUBSCRIPTION_INITSCAN, 10);
   else if (mm->mm_network->mn_idlescan)
@@ -1295,6 +1295,12 @@ mpegts_mux_post_create ( mpegts_mux_t *mm )
                                   SUBSCRIPTION_IDLESCAN, 10);
 
   return mm;
+}
+
+mpegts_mux_t *
+mpegts_mux_post_create ( mpegts_mux_t *mm )
+{
+  return mpegts_mux_post_create_ex(mm, 0);
 }
 
 void

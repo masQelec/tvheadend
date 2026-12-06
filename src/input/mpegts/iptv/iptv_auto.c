@@ -1323,7 +1323,7 @@ skip_url:
     htsmsg_add_str(conf, "iptv_epgid", epgid);
   if (tags)
     htsmsg_add_str(conf, "iptv_tags", tags);
-  if (!in->in_scan_create)
+  if (!in->in_scan_create && !(in->mn_skipinitscan && in->in_service_id))
     htsmsg_add_s32(conf, "scan_result", MM_SCAN_OK);
   if (custom[0])
     htsmsg_add_str(conf, "iptv_hdr", custom);
@@ -1343,7 +1343,7 @@ skip_url:
 
   im = iptv_mux_create0(in, NULL, conf);
   if (im)
-    mpegts_mux_post_create((mpegts_mux_t *)im);
+    iptv_mux_post_create(im);
   htsmsg_destroy(conf);
 
   if (im) {

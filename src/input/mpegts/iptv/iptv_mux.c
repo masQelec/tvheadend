@@ -445,3 +445,18 @@ iptv_mux_create0 ( iptv_network_t *in, const char *uuid, htsmsg_t *conf )
 
   return im;
 }
+
+/* Automatic IPTV with a configured service needs no discovery scan.
+ * Preserve scan_result and the independent idle/manual scan policies. */
+mpegts_mux_t *
+iptv_mux_post_create(iptv_mux_t *im)
+{
+  iptv_network_t *in;
+  int skip;
+  if (!im) return NULL;
+  in = (iptv_network_t *)im->mm_network;
+  skip = in->mn_id.in_class == &iptv_auto_network_class &&
+         in->mn_skipinitscan && !in->in_scan_create &&
+         in->in_service_id && !LIST_EMPTY(&im->mm_services);
+  return mpegts_mux_post_create_ex((mpegts_mux_t *)im, skip);
+}
