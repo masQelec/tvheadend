@@ -1251,8 +1251,15 @@ pass_muxer_start_finish(pass_muxer_t *pm, int synchronized, const char *reason)
     tvhdebug(LS_PASS, "IPTV recording: initial video access point found (backup=%zu candidate=%zu capacity=%zu)",
              pm->pm_start_backup_len, pm->pm_start_len, pm->pm_start_backup_capacity);
   }
-  if (len && !pm->pm_error)
-    pass_muxer_write_ts_bytes((muxer_t *)pm, data, len);
+  /* The PID rewrite path may allocate a second output buffer of the
+   * supplied length. Replay in bounded, aligned chunks so a large
+   * fallback does not require another equally large allocation. */
+  while (len && !pm->pm_error) {
+    size_t chunk = MIN(len, (size_t)(188 * 256));
+    pass_muxer_write_ts_bytes((muxer_t *)pm, data, chunk);
+    data += chunk;
+    len -= chunk;
+  }
   free(pm->pm_start_buf);
   free(pm->pm_start_backup);
   pm->pm_start_buf = pm->pm_start_backup = NULL;
