@@ -3103,6 +3103,81 @@ void dvr_event_running(epg_broadcast_t *e, epg_running_t running)
  * TODO - Investigate writing the start marker when the recording passes the epg start point
  *        This could be handy when chase-playing a recording-in-progress.
  */
+/* Open only a sibling sidecar of the last registered recording. For
+ * removable media both the recording and sidecar must belong to the
+ * original verified volume; never recreate a marker during lookup.
+ * A new sidecar is created exclusively, not truncated on collision. */
+FILE *
+dvr_recording_sidecar_open(dvr_entry_t *de, const char *path, int create)
+{
+  htsmsg_field_t *last = htsmsg_field_last(de->de_files);
+  htsmsg_t *m = last ? htsmsg_field_get_map(last) : NULL;
+  const char *filename = m ? htsmsg_get_str(m, "filename") : NULL;
+  const char *token = m ? htsmsg_get_str(m, "g3bd_usb_volume_id") : NULL;
+  const char *slash, *dot, *ext;
+  char root[PATH_MAX], actual[33];
+  size_t len, stem;
+  unsigned long id = 0;
+  int rootfd, recording_fd = -1, fd = -1;
+  FILE *fp = NULL;
+
+  if (!filename || !path)
+    return NULL;
+  if (!token && strncmp(filename, "/var/media/", 11))
+    return tvh_fopen(path, create ? "w" : "r");
+  if (!token || strncmp(filename, "/var/media/", 11))
+    return NULL;
+  slash = strchr(filename + 11, '/');
+  dot = strrchr(filename, '.');
+  if (!slash || !dot || dot <= strrchr(filename, '/'))
+    return NULL;
+  stem = dot - filename + 1;
+  if (strncmp(path, filename, stem))
+    return NULL;
+  ext = path + stem;
+  if (strcmp(ext, "sm") && strcmp(ext, "edl") && strcmp(ext, "txt"))
+    return NULL;
+  if (create && strcmp(ext, "sm"))
+    return NULL;
+  len = slash - filename;
+  if (len >= sizeof(root))
+    return NULL;
+  memcpy(root, filename, len);
+  root[len] = 0;
+
+  if (dvr_usb_storage_check_mount_identity(root, &id) != 1)
+    return NULL;
+  rootfd = dvr_usb_secure_open_root(root);
+  if (rootfd < 0)
+    return NULL;
+  if (!dvr_usb_secure_root_matches_id(rootfd, id) ||
+      dvr_usb_secure_recording_verify_at(rootfd, slash + 1, token, &recording_fd) ||
+      !dvr_usb_secure_root_is_current(rootfd, root))
+    goto done;
+
+  if (create)
+    fd = dvr_usb_secure_open_at(rootfd, path + len + 1,
+          de->de_config->dvr_muxcnf.m_directory_permissions,
+          de->de_config->dvr_muxcnf.m_file_permissions);
+  else if (dvr_usb_secure_recording_verify_at(rootfd, path + len + 1, token, &fd))
+    goto done;
+  if (fd < 0 ||
+      dvr_usb_secure_volume_token_read(rootfd, actual) ||
+      strcmp(actual, token) ||
+      !dvr_usb_secure_root_is_current(rootfd, root))
+    goto done;
+  fp = fdopen(fd, create ? "w" : "r");
+  if (fp)
+    fd = -1;
+done:
+  if (fd >= 0)
+    close(fd);
+  if (recording_fd >= 0)
+    close(recording_fd);
+  close(rootfd);
+  return fp;
+}
+
 void
 dvr_create_recording_scene_markers(dvr_entry_t *de)
 {
@@ -3169,7 +3244,7 @@ dvr_create_recording_scene_markers(dvr_entry_t *de)
   //                         ^                     ^
   //                    scene marker          scene marker
   
-  if(de->de_start && de->de_stop && filecount == 1)
+  if(filename && de->de_start && de->de_stop && filecount == 1)
   {
     //Build a temporary file name for the SM file.
     temp_len = strlen(filename);
@@ -3223,7 +3298,7 @@ dvr_create_recording_scene_markers(dvr_entry_t *de)
     {
 
       //Open the SM file.
-      if (!(sm_file = tvh_fopen(temp_filename, "w")))
+      if (!(sm_file = dvr_recording_sidecar_open(de, temp_filename, 1)))
       {
         tvherror(LS_DVR, "Unable to create sm file '%s'.", temp_filename);
         free(temp_filename);
