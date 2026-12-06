@@ -101,6 +101,10 @@ iptv_recovery_supported(const iptv_program_map_t *m)
       case 0x0f: case 0x11: /* AAC */
       case 0x10: case 0x1b: case 0x24: /* MPEG4, AVC, HEVC */
         break;
+      case 0x81: /* AC-3 with explicit registration descriptor */
+        if (m->private_audio[pid] != 0x6a)
+          return 0;
+        break;
       case 0x06: /* Explicitly identified DVB private audio */
         if (m->private_audio[pid] != 0x6a && m->private_audio[pid] != 0x7a)
           return 0;
