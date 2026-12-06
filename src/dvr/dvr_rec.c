@@ -1909,6 +1909,36 @@ get_dts_ref(th_pkt_t *pkt, streaming_start_t *ss)
 /**
  *
  */
+/* A conservative recording-side watchdog: count a prolonged absence
+ * of accepted media once, on recovery or shutdown. This measures delivery
+ * to DVR, not exact missing programme duration. No subscription restart. */
+static void
+dvr_input_gap_check(dvr_entry_t *de, int64_t *last, int media,
+                    int running_disabled, int comm_skip)
+{
+  int64_t now = mclk();
+  time_t start, stop, pause;
+
+  if (!running_disabled) {
+    start = atomic_get_time_t(&de->de_running_start);
+    stop = atomic_get_time_t(&de->de_running_stop);
+    pause = atomic_get_time_t(&de->de_running_pause);
+    if ((stop && stop > start) ||
+        (comm_skip && pause && pause >= start)) {
+      *last = 0;
+      return;
+    }
+  }
+  if (*last && now - *last >= sec2mono(30)) {
+    if (de->de_input_gaps < UINT32_MAX)
+      de->de_input_gaps++;
+    tvhwarn(LS_DVR, "Recording input gap: %s (%"PRId64" seconds)",
+            lang_str_get(de->de_title, NULL),
+            (int64_t)((now - *last) / sec2mono(1)));
+  }
+  *last = media ? now : 0;
+}
+
 static void *
 dvr_thread(void *aux)
 {
@@ -1924,6 +1954,7 @@ dvr_thread(void *aux)
   int commercial = COMMERCIAL_UNKNOWN;
   int running_disabled;
   int64_t packets = 0, dts_offset = PTS_UNSET;
+  int64_t last_media = 0;
   time_t now, real_start, start_time = 0, running_start = 0, running_stop = 0;
   char *postproc;
   char ubuf[UUID_HEX_SIZE];
@@ -2002,6 +2033,7 @@ dvr_thread(void *aux)
       dvr_rec_set_state(de, rs, 0);
 
       if ((rs == DVR_RS_COMMERCIAL && comm_skip) || !epg_running) {
+        last_media = 0;
         if (ss && packets && running_start == 0) {
           dvr_streaming_restart(de, &run);
           packets = 0;
@@ -2060,6 +2092,7 @@ dvr_thread(void *aux)
         pkt3->pkt_dts -= dts_offset;
         if (pkt3->pkt_pts != PTS_UNSET)
           pkt3->pkt_pts -= dts_offset;
+        dvr_input_gap_check(de, &last_media, 1, running_disabled, comm_skip);
         dvr_thread_pkt_stats(de, pkt3, 1);
         muxer_write_pkt(prch->prch_muxer, sm->sm_type, pkt3);
       } else {
@@ -2081,6 +2114,7 @@ dvr_thread(void *aux)
         break;
 
       if ((rs == DVR_RS_COMMERCIAL && comm_skip) || !epg_running) {
+        last_media = 0;
         if (packets && running_start == 0) {
           dvr_streaming_restart(de, &run);
           packets = 0;
@@ -2114,6 +2148,7 @@ dvr_thread(void *aux)
         sm2->sm_data = NULL;
         streaming_msg_free(sm2);
       }
+      dvr_input_gap_check(de, &last_media, 1, running_disabled, comm_skip);
       dvr_thread_mpegts_stats(de, sm->sm_data);
       muxer_write_pkt(prch->prch_muxer, sm->sm_type, sm->sm_data);
       sm->sm_data = NULL;
@@ -2130,6 +2165,8 @@ dvr_thread(void *aux)
       break;
 
     case SMT_STOP:
+       if (sm->sm_code != SM_CODE_SOURCE_RECONFIGURED)
+         dvr_input_gap_check(de, &last_media, 0, running_disabled, comm_skip);
        if (sm->sm_code == SM_CODE_SOURCE_RECONFIGURED) {
 	 // Subscription is restarting, wait for SMT_START
 	 if (muxing)
@@ -2212,6 +2249,7 @@ fin:
       break;
 
     case SMT_EXIT:
+      dvr_input_gap_check(de, &last_media, 0, running_disabled, comm_skip);
       run = 0;
       break;
     }//END of switch statement
