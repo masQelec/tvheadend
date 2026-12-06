@@ -31,6 +31,7 @@
 #include "spawn.h"
 
 #define PASS_PID_COUNT 8192
+#define PASS_START_LIMIT (188 * 12000)
 
 typedef struct pass_muxer {
   muxer_t;
@@ -54,6 +55,19 @@ typedef struct pass_muxer {
   uint8_t           *pm_pid_buf;
   size_t             pm_pid_buf_size;
   uint8_t            pm_pid_active;
+
+  /* Bounded, file-local IPTV video startup gate. */
+  int pm_start_wait;
+  int pm_start_pid;
+  int pm_start_hevc;
+  unsigned pm_start_sets;
+  unsigned pm_start_zeros;
+  int pm_start_nal;
+  int pm_start_cc;
+  int pm_start_pat;
+  int pm_start_pmt;
+  uint8_t *pm_start_buf;
+  size_t pm_start_len;
 
   /* TS muxing */
   uint8_t  pm_rewrite_sdt;
@@ -347,6 +361,8 @@ pass_muxer_pat_cb(mpegts_psi_table_t *mt, const uint8_t *buf, int len)
 
   if (ol > 0 && (l = dvb_table_remux(mt, out, ol, &ob)) > 0) {
     pass_muxer_write((muxer_t *)pm, ob, l);
+    if (!pm->pm_error)
+      pm->pm_start_pat = 1;
     free(ob);
   }
 }
@@ -461,6 +477,8 @@ pass_muxer_pmt_cb(mpegts_psi_table_t *mt, const uint8_t *buf, int len)
 
   if (ol > 0 && (l = dvb_table_remux(mt, out, ol, &ob)) > 0) {
     pass_muxer_write((muxer_t *)pm, ob, l);
+    if (!pm->pm_error)
+      pm->pm_start_pmt = 1;
     free(ob);
   }
 }
@@ -714,6 +732,25 @@ pass_muxer_reconfigure(muxer_t* m, const struct streaming_start *ss)
   const streaming_start_component_t *ssc;
   int i;
 
+  if (pm->pm_start_wait) {
+    pm->pm_start_len = 0;
+    pm->pm_start_sets = pm->pm_start_zeros = 0;
+    pm->pm_start_nal = 0;
+    pm->pm_start_cc = -1;
+    pm->pm_start_pat = pm->pm_start_pmt = 0;
+    pm->pm_start_pid = -1;
+    for (i = 0; i < ss->ss_num_components; i++) {
+      ssc = &ss->ss_components[i];
+      if (!ssc->ssc_disabled && (ssc->es_type == SCT_H264 || ssc->es_type == SCT_HEVC)) {
+        pm->pm_start_pid = ssc->es_pid;
+        pm->pm_start_hevc = ssc->es_type == SCT_HEVC;
+        break;
+      }
+    }
+    if (pm->pm_start_pid < 0)
+      pm->pm_start_wait = 0;
+  }
+
   pm->pm_src_sid     = ss->ss_service_id;
   pm->pm_src_tsid    = ss->ss_si.si_tsid;
   pm->pm_src_onid    = ss->ss_si.si_onid;
@@ -773,6 +810,29 @@ pass_muxer_reconfigure(muxer_t* m, const struct streaming_start *ss)
 static int
 pass_muxer_init(muxer_t* m, struct streaming_start *ss, const char *name)
 {
+  pass_muxer_t *pm = (pass_muxer_t *)m;
+  int i, videos = 0, supported = 0;
+
+  /* Restrict to ordinary file recordings with a rewritten programme
+   * map and exactly one supported video stream. Raw muxes and live
+   * sockets keep their original byte-for-byte startup behaviour. */
+  if (pm->pm_seekable && m->m_config.m_type == MC_PASS &&
+      m->m_config.u.pass.m_rewrite_pat && m->m_config.u.pass.m_rewrite_pmt &&
+      ss->ss_si.si_network_type && !strcmp(ss->ss_si.si_network_type, "IPTV")) {
+    for (i = 0; i < ss->ss_num_components; i++) {
+      const streaming_start_component_t *ssc = &ss->ss_components[i];
+      if (!ssc->ssc_disabled && SCT_ISVIDEO(ssc->es_type)) {
+        videos++;
+        supported = ssc->es_type == SCT_H264 || ssc->es_type == SCT_HEVC;
+      }
+    }
+    if (videos == 1 && supported) {
+      pm->pm_start_buf = malloc(PASS_START_LIMIT);
+      if (!pm->pm_start_buf)
+        return -1;
+      pm->pm_start_wait = 1;
+    }
+  }
   return pass_muxer_reconfigure(m, ss);
 }
 
@@ -1047,21 +1107,17 @@ pass_muxer_process_payload(pass_muxer_t *pm, const uint8_t *src, size_t offset,
 }
 
 static void
-pass_muxer_write_ts(muxer_t *m, pktbuf_t *pb)
+pass_muxer_write_ts_bytes(muxer_t *m, const uint8_t *src, size_t write_len)
 {
   pass_muxer_t *pm = (pass_muxer_t*)m;
   int len;
   int pid;
   const uint8_t *out;
   const uint8_t *pkt;
-  const uint8_t *src;
   size_t left;
   size_t offset;
-  size_t write_len;
 
-  src = pktbuf_ptr(pb);
   pkt = src;
-  write_len = pktbuf_len(pb);
   if (pass_muxer_rewrite_enabled(pm)) {
     if (pass_muxer_output_buffer(pm, src, write_len))
       return;
@@ -1097,6 +1153,149 @@ pass_muxer_write_ts(muxer_t *m, pktbuf_t *pb)
 /**
  * Write a packet directly to the file descriptor
  */
+/* Scan Annex B start codes across TS packet boundaries, but never
+ * across an abandoned PES. Require the parameter-set NAL types before
+ * an IDR (H.264) or BLA/IDR (HEVC). This is a conservative structural
+ * check, not a full decoder or parameter-set ID validation. */
+static int
+pass_muxer_start_scan(pass_muxer_t *pm, const uint8_t *p, size_t len)
+{
+  unsigned b, type, required = pm->pm_start_hevc ? 7 : 3;
+  while (len--) {
+    b = *p++;
+    if (pm->pm_start_nal) {
+      pm->pm_start_nal = 0;
+      pm->pm_start_zeros = 0;
+      if (b & 0x80)
+        return -1;
+      type = pm->pm_start_hevc ? (b >> 1) & 63 : b & 31;
+      if (pm->pm_start_hevc) {
+        if (type >= 32 && type <= 34)
+          pm->pm_start_sets |= 1U << (type - 32);
+        else if (type <= 31)
+          return (type >= 16 && type <= 20 &&
+                  pm->pm_start_sets == required) ? 1 : -1;
+      } else {
+        if (type == 7 || type == 8)
+          pm->pm_start_sets |= 1U << (type - 7);
+        else if (type >= 1 && type <= 5)
+          return (type == 5 && pm->pm_start_sets == required) ? 1 : -1;
+      }
+    } else if (b == 0) {
+      if (pm->pm_start_zeros < 3)
+        pm->pm_start_zeros++;
+    } else {
+      if (b == 1 && pm->pm_start_zeros >= 2)
+        pm->pm_start_nal = 1;
+      pm->pm_start_zeros = 0;
+    }
+  }
+  return 0;
+}
+
+static void
+pass_muxer_start_reset(pass_muxer_t *pm)
+{
+  pm->pm_start_len = 0;
+  pm->pm_start_sets = pm->pm_start_zeros = 0;
+  pm->pm_start_nal = 0;
+  pm->pm_start_cc = -1;
+}
+
+static void
+pass_muxer_write_ts(muxer_t *m, pktbuf_t *pb)
+{
+  pass_muxer_t *pm = (pass_muxer_t *)m;
+  const uint8_t *p = pktbuf_ptr(pb), *payload;
+  size_t left = pktbuf_len(pb), off;
+  int pid, afc, cc, result, start;
+
+  if (left % 188) {
+    pm->pm_error = EINVAL;
+    m->m_errors++;
+    return;
+  }
+  while (pm->pm_start_wait && left >= 188 && !pm->pm_error) {
+    if (p[0] != 0x47 || (p[1] & 0x80) || (p[3] & 0xc0)) {
+      pass_muxer_start_reset(pm);
+      goto next;
+    }
+    pid = ((p[1] & 0x1f) << 8) | p[2];
+    /* Write only programme tables while seeking. They use the normal
+     * rewrite path and are never duplicated in the candidate buffer. */
+    if (pid == DVB_PAT_PID || pid == pm->pm_pmt_pid) {
+      pass_muxer_write_ts_bytes(m, p, 188);
+      goto next;
+    }
+    if (pid != pm->pm_start_pid) {
+      if (pm->pm_start_len) {
+        if (pm->pm_start_len > PASS_START_LIMIT - 188)
+          pass_muxer_start_reset(pm);
+        else {
+          memcpy(pm->pm_start_buf + pm->pm_start_len, p, 188);
+          pm->pm_start_len += 188;
+        }
+      }
+      goto next;
+    }
+    afc = (p[3] >> 4) & 3;
+    cc = p[3] & 15;
+    start = !!(p[1] & 0x40);
+    if (afc == 0) {
+      pass_muxer_start_reset(pm);
+      goto next;
+    }
+    if (!(afc & 1))
+      goto next;
+    off = 4;
+    if (afc & 2)
+      off += 1 + p[4];
+    if (off >= 188) {
+      pass_muxer_start_reset(pm);
+      goto next;
+    }
+    payload = p + off;
+    if (start) {
+      pass_muxer_start_reset(pm);
+      /* Only start at a complete MPEG-2 PES header in this TS packet. */
+      if (188 - off < 9 || payload[0] || payload[1] ||
+          payload[2] != 1 || (payload[3] & 0xf0) != 0xe0 ||
+          (payload[6] & 0xc0) != 0x80)
+        goto next;
+      off += 9 + payload[8];
+      if (off > 188)
+        goto next;
+    } else if (!pm->pm_start_len ||
+               cc != ((pm->pm_start_cc + 1) & 15)) {
+      pass_muxer_start_reset(pm);
+      goto next;
+    }
+    if (pm->pm_start_len > PASS_START_LIMIT - 188) {
+      pass_muxer_start_reset(pm);
+      goto next;
+    }
+    pm->pm_start_cc = cc;
+    memcpy(pm->pm_start_buf + pm->pm_start_len, p, 188);
+    pm->pm_start_len += 188;
+    result = pass_muxer_start_scan(pm, p + off, 188 - off);
+    if (result < 0 || (result > 0 && (!pm->pm_start_pat || !pm->pm_start_pmt))) {
+      pass_muxer_start_reset(pm);
+    } else if (result > 0) {
+      pm->pm_start_wait = 0;
+      pass_muxer_write_ts_bytes(m, pm->pm_start_buf, pm->pm_start_len);
+      free(pm->pm_start_buf);
+      pm->pm_start_buf = NULL;
+      pm->pm_start_len = 0;
+      tvhdebug(LS_PASS, "IPTV recording: initial video access point found");
+    }
+next:
+    p += 188;
+    left -= 188;
+  }
+  if (left && !pm->pm_error)
+    pass_muxer_write_ts_bytes(m, p, left);
+}
+
 static int
 pass_muxer_write_pkt(muxer_t *m, streaming_message_type_t smt, void *data)
 {
@@ -1138,6 +1337,10 @@ pass_muxer_close(muxer_t *m)
 {
   pass_muxer_t *pm = (pass_muxer_t*)m;
 
+  if (pm->pm_start_wait) {
+    tvhwarn(LS_PASS, "IPTV recording: no initial video access point found");
+    m->m_errors++;
+  }
   if(pm->pm_spawn_pid > 0)
     spawn_kill(pm->pm_spawn_pid, tvh_kill_to_sig(pm->m_config.u.pass.m_killsig),
                pm->m_config.u.pass.m_killtimeout);
@@ -1171,6 +1374,7 @@ pass_muxer_destroy(muxer_t *m)
   free(pm->pm_pid_cc);
   free(pm->pm_pid_rewrite_cc);
   free(pm->pm_pid_buf);
+  free(pm->pm_start_buf);
 
   dvb_table_parse_done(&pm->pm_pat);
   dvb_table_parse_done(&pm->pm_pmt);
