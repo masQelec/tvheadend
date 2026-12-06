@@ -210,7 +210,6 @@ iptv_libav_session(iptv_libav_priv_t *la, int *stable, int *input_error)
   int64_t offset_us = 0, timestamp_us, end_us, duration_us;
   int64_t previous_end = la->timeline_end_us;
   int offset_set = previous_end == AV_NOPTS_VALUE;
-  int recovering = !offset_set;
   int video_index = -1, waiting_keyframe = 0;
 
   *stable = 0;
@@ -306,7 +305,8 @@ iptv_libav_session(iptv_libav_priv_t *la, int *stable, int *input_error)
     goto fail;
   }
 
-  waiting_keyframe = recovering && video_index >= 0;
+  /* A fresh live session can also begin in the middle of a GOP. */
+  waiting_keyframe = video_index >= 0 && (la->http_input || !offset_set);
   while (atomic_get(&la->running)) {
     iptv_libav_io_begin(la);
     ret = av_read_frame(la->ictx, &pkt);
@@ -343,7 +343,6 @@ iptv_libav_session(iptv_libav_priv_t *la, int *stable, int *input_error)
     if (waiting_keyframe) {
       if (pkt.stream_index != video_index || !(pkt.flags & AV_PKT_FLAG_KEY))
         goto unref;
-      waiting_keyframe = 0;
     }
     timestamp_us = pkt.dts != AV_NOPTS_VALUE ?
       av_rescale_q(pkt.dts, in_stream->time_base, AV_TIME_BASE_Q) :
@@ -358,6 +357,7 @@ iptv_libav_session(iptv_libav_priv_t *la, int *stable, int *input_error)
       offset_set = 1;
       tvhinfo(LS_IPTV, "libav: recovery timestamp offset %"PRId64" us", offset_us);
     }
+    waiting_keyframe = 0;
     duration_us = av_rescale_q(pkt.duration, in_stream->time_base, AV_TIME_BASE_Q);
     end_us = timestamp_us == AV_NOPTS_VALUE ? AV_NOPTS_VALUE :
       timestamp_us + offset_us + MAX(duration_us, 0);
