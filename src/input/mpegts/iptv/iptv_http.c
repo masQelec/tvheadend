@@ -346,14 +346,15 @@ iptv_http_data
 /*
  * Complete data
  */
-static void
+static int
 iptv_http_reconnect ( http_client_t *hc, const char *url )
 {
   url_t u;
-  int r;
+  int r = -EINVAL;
 
   urlinit(&u);
-  if (!urlparse(url, &u)) {
+  if (url && !urlparse(url, &u) && u.scheme &&
+      (!strcasecmp(u.scheme, "http") || !strcasecmp(u.scheme, "https"))) {
     tvh_mutex_lock(&hc->hc_mutex);
     hc->hc_keepalive = 0;
     r = http_client_simple_reconnect(hc, &u, HTTP_VERSION_1_1);
@@ -364,6 +365,7 @@ iptv_http_reconnect ( http_client_t *hc, const char *url )
     tvherror(LS_IPTV, "HLS: invalid playlist URL");
   }
   urlreset(&u);
+  return r < 0 ? r : 0;
 }
 
 /*
@@ -437,7 +439,7 @@ iptv_http_complete
   const char *s;
   char *url;
   htsmsg_t *m, *m2;
-  int r;
+  int r, result = 0;
   char * absolute_key_url = NULL;
 
   if (hp == NULL || hp->shutdown || hp->im == NULL)
@@ -458,10 +460,16 @@ url:
     url = iptv_http_get_url(hp, m);
     if (hp->hls_m3u == m)
       m = NULL;
+    if (url == NULL) {
+      tvherror(LS_IPTV, "m3u contents parsing failed");
+      result = -EINVAL;
+      goto end;
+    }
     if (hp->hls_key) {
       s = htsmsg_get_str(hp->hls_key, "METHOD");
       if (s == NULL || strcmp(s, "AES-128")) {
         tvherror(LS_IPTV, "HLS: unsupported crypto method");
+        result = -EINVAL;
         goto end;
       }
       memset(&hp->hls_aes128.iv, 0, sizeof(hp->hls_aes128.iv));
@@ -470,6 +478,7 @@ url:
         if (s[0] != '0' || (s[1] != 'x' && s[1] != 'X') ||
             strlen(s) != (AES_BLOCK_SIZE * 2) + 2) {
           tvherror(LS_IPTV, "HLS: invalid IV type or length");
+          result = -EINVAL;
           goto end;
         }
         hex2bin(hp->hls_aes128.iv, sizeof(hp->hls_aes128.iv), s + 2);
@@ -477,6 +486,7 @@ url:
       s = htsmsg_get_str(hp->hls_key, "URI");
       if (s == NULL) {
         tvherror(LS_IPTV, "no URI in KEY attribute");
+        result = -EINVAL;
         goto end;
       }
       if (memcmp(s, "../", strlen("../")) == 0) {
@@ -497,16 +507,11 @@ url:
       }
     }
     tvhtrace(LS_IPTV, "HLS: playlist URI resolved");
-    if (url == NULL) {
-      tvherror(LS_IPTV, "m3u contents parsing failed");
-      goto fin;
-    }
 new_m3u:
-    iptv_http_reconnect(hc, url);
+    result = iptv_http_reconnect(hc, url);
 end:
     free(url);
     free(absolute_key_url);
-fin:
     htsmsg_destroy(m);
   } else {
     if (hp->hls_url && hp->hls_m3u) {
@@ -526,7 +531,7 @@ fin:
       }
     }
   }
-  return 0;
+  return result;
 }
 
 static int
@@ -534,22 +539,23 @@ iptv_http_complete_key
   ( http_client_t *hc )
 {
   http_priv_t *hp = hc->hc_aux;
+  int result;
 
   if (hp == NULL || hp->shutdown)
     return 0;
   tvhtrace(LS_IPTV, "received key len %d", hp->key_sbuf.sb_ptr);
   if (hp->key_sbuf.sb_ptr != AES_BLOCK_SIZE) {
     tvherror(LS_IPTV, "AES-128 key wrong length (%d)\n", hp->key_sbuf.sb_ptr);
-    return 0;
+    return -EINVAL;
   }
   AES_set_decrypt_key(hp->key_sbuf.sb_data, 128, &hp->hls_aes128.key);
   hc->hc_data_complete = iptv_http_complete;
-  iptv_http_reconnect(hc, hp->hls_url_after_key);
+  result = iptv_http_reconnect(hc, hp->hls_url_after_key);
   free(hp->hls_url_after_key);
   hp->hls_url_after_key = NULL;
   htsmsg_destroy(hp->hls_key);
   hp->hls_key = NULL;
-  return 0;
+  return result;
 }
 
 /*
