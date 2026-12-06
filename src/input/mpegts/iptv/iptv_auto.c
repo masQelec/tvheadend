@@ -1508,7 +1508,8 @@ iptv_auto_network_process_m3u(iptv_network_t *in, char *data,
 
   m = parse_m3u(data, in->in_ctx_charset, host_url);
   items = m ? htsmsg_get_list(m, "items") : NULL;
-  if (r18_validate_items(in, items, remove_args, ignore_args, ignore_path)) {
+  if ((m && htsmsg_get_bool_or_default(m, "incomplete-extinf", 0)) ||
+      r18_validate_items(in, items, remove_args, ignore_args, ignore_path)) {
     if (m) htsmsg_destroy(m);
     tvherror(LS_IPTV, "R18 invalid playlist item; no mux changes applied");
     return -1;
