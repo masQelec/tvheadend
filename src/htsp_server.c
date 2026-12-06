@@ -247,14 +247,13 @@ static void
 htsp_trace(htsp_connection_t *htsp, int subsystem,
            const char *prefix, htsmsg_t *m)
 {
-  htsbuf_queue_t q;
-  char *s;
-  htsbuf_queue_init(&q, 0);
-  htsmsg_json_serialize(m, &q, 0);
-  s = htsbuf_to_string(&q);
-  htsbuf_queue_flush(&q);
-  tvhtrace(subsystem, "%s - %s '%s'", htsp->htsp_logname, prefix, s);
-  free(s);
+  uint32_t seq;
+  /* HTSP API messages may include complete configuration objects,
+   * authentication material and provider URLs. Log only metadata. */
+  if (!htsmsg_get_u32(m, "seq", &seq))
+    tvhtrace(subsystem, "%s - %s (seq=%u)", htsp->htsp_logname, prefix, seq);
+  else
+    tvhtrace(subsystem, "%s - %s", htsp->htsp_logname, prefix);
 }
 
 static void
@@ -3831,11 +3830,11 @@ readmsg:
     }
 
     if((method = htsmsg_get_str(m, "method")) != NULL) {
-      tvhtrace(LS_HTSP, "%s - method %s", htsp->htsp_logname, method);
       if (tvhtrace_enabled())
         htsp_trace(htsp, LS_HTSP_REQ, "request", m);
       for(i = 0; i < NUM_METHODS; i++) {
         if(!strcmp(method, htsp_methods[i].name)) {
+          tvhtrace(LS_HTSP, "%s - method %s", htsp->htsp_logname, htsp_methods[i].name);
 
           if((htsp->htsp_granted_access->aa_rights &
               htsp_methods[i].privmask) !=

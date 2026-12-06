@@ -82,7 +82,7 @@ api_exec ( access_t *perm, const char *subsystem,
   ah = RB_FIND(&api_hook_tree, &skel, link, ah_cmp);
 
   if (!ah) {
-    tvhwarn(LS_API, "failed to find subsystem [%s]", subsystem);
+    tvhwarn(LS_API, "unknown API subsystem");
     return ENOSYS; // TODO: is this really the right error code?
   }
 
