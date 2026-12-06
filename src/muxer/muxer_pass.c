@@ -73,6 +73,8 @@ typedef struct pass_muxer {
   uint8_t *pm_start_backup;
   size_t pm_start_backup_len;
   int pm_start_degraded;
+  uint8_t pm_start_audio[PASS_PID_COUNT / 8];
+  uint8_t pm_start_audio_seen[PASS_PID_COUNT / 8];
 
   /* TS muxing */
   uint8_t  pm_rewrite_sdt;
@@ -98,6 +100,9 @@ typedef struct pass_muxer {
 
 static void
 pass_muxer_write(muxer_t *m, const void *data, size_t size);
+
+static void
+pass_muxer_start_finish(pass_muxer_t *pm, int synchronized);
 
 static uint16_t
 pass_muxer_map_pid(const pass_muxer_t *pm, uint16_t pid)
@@ -737,7 +742,12 @@ pass_muxer_reconfigure(muxer_t* m, const struct streaming_start *ss)
   const streaming_start_component_t *ssc;
   int i;
 
+  /* Buffered packets belong to the old PID generation. Flush with
+   * the old map before changing components; never reinterpret them. */
+  if (pm->pm_start_wait && pm->pm_ss)
+    pass_muxer_start_finish(pm, 0);
   if (pm->pm_start_wait) {
+    memset(pm->pm_start_audio, 0, sizeof(pm->pm_start_audio));
     pm->pm_start_len = 0;
     pm->pm_start_sets = pm->pm_start_zeros = 0;
     pm->pm_start_nal = 0;
@@ -746,10 +756,13 @@ pass_muxer_reconfigure(muxer_t* m, const struct streaming_start *ss)
     pm->pm_start_pid = -1;
     for (i = 0; i < ss->ss_num_components; i++) {
       ssc = &ss->ss_components[i];
-      if (!ssc->ssc_disabled && (ssc->es_type == SCT_H264 || ssc->es_type == SCT_HEVC)) {
+      if (ssc->ssc_disabled || ssc->es_pid <= 0 || ssc->es_pid >= PASS_PID_COUNT)
+        continue;
+      if (SCT_ISAUDIO(ssc->es_type))
+        pm->pm_start_audio[ssc->es_pid / 8] |= 1U << (ssc->es_pid % 8);
+      if (ssc->es_type == SCT_H264 || ssc->es_type == SCT_HEVC) {
         pm->pm_start_pid = ssc->es_pid;
         pm->pm_start_hevc = ssc->es_type == SCT_HEVC;
-        break;
       }
     }
     if (pm->pm_start_pid < 0)
@@ -1207,6 +1220,7 @@ pass_muxer_start_reset(pass_muxer_t *pm)
   pm->pm_start_sets = pm->pm_start_zeros = 0;
   pm->pm_start_nal = 0;
   pm->pm_start_cc = -1;
+  memset(pm->pm_start_audio_seen, 0, sizeof(pm->pm_start_audio_seen));
 }
 
 /* The fallback preserves the original packet sequence from the start
@@ -1242,6 +1256,11 @@ pass_muxer_write_ts(muxer_t *m, pktbuf_t *pb)
   size_t left = pktbuf_len(pb), off;
   int pid, afc, cc, result, start;
 
+  if (!pm->pm_start_wait) {
+    if (left)
+      pass_muxer_write_ts_bytes(m, p, left);
+    return;
+  }
   if (left % 188) {
     pm->pm_error = EINVAL;
     m->m_errors++;
@@ -1268,6 +1287,13 @@ pass_muxer_write_ts(muxer_t *m, pktbuf_t *pb)
     pm->pm_start_backup_len += 188;
     if (pid != pm->pm_start_pid) {
       if (pm->pm_start_len) {
+        unsigned bit = 1U << (pid % 8);
+        if (pm->pm_start_audio[pid / 8] & bit) {
+          if (p[1] & 0x40)
+            pm->pm_start_audio_seen[pid / 8] |= bit;
+          if (!(pm->pm_start_audio_seen[pid / 8] & bit))
+            goto next;
+        }
         if (pm->pm_start_len > PASS_START_LIMIT - 188)
           pass_muxer_start_reset(pm);
         else {
@@ -1284,8 +1310,16 @@ pass_muxer_write_ts(muxer_t *m, pktbuf_t *pb)
       pass_muxer_start_reset(pm);
       goto next;
     }
-    if (!(afc & 1))
+    if ((afc & 2) && (p[4] > 183 ||
+        (p[4] && (p[5] & 0x80))))
+      pass_muxer_start_reset(pm);
+    if (!(afc & 1)) {
+      if (pm->pm_start_len && pm->pm_start_len <= PASS_START_LIMIT - 188) {
+        memcpy(pm->pm_start_buf + pm->pm_start_len, p, 188);
+        pm->pm_start_len += 188;
+      }
       goto next;
+    }
     off = 4;
     if (afc & 2)
       off += 1 + p[4];
@@ -1295,15 +1329,22 @@ pass_muxer_write_ts(muxer_t *m, pktbuf_t *pb)
     }
     payload = p + off;
     if (start) {
-      pass_muxer_start_reset(pm);
+      /* A parameter-set-only PES may precede the IDR PES. Preserve the
+       * candidate across valid consecutive video PES boundaries. */
+      if (!pm->pm_start_len || cc != ((pm->pm_start_cc + 1) & 15))
+        pass_muxer_start_reset(pm);
       /* Only start at a complete MPEG-2 PES header in this TS packet. */
       if (188 - off < 9 || payload[0] || payload[1] ||
           payload[2] != 1 || (payload[3] & 0xf0) != 0xe0 ||
-          (payload[6] & 0xc0) != 0x80)
+          (payload[6] & 0xc0) != 0x80) {
+        pass_muxer_start_reset(pm);
         goto next;
+      }
       off += 9 + payload[8];
-      if (off > 188)
+      if (off > 188) {
+        pass_muxer_start_reset(pm);
         goto next;
+      }
     } else if (!pm->pm_start_len ||
                cc != ((pm->pm_start_cc + 1) & 15)) {
       pass_muxer_start_reset(pm);
