@@ -1924,7 +1924,8 @@ typedef struct dvr_input_gap {
 #define DVR_INPUT_STABLE_MAX_INTERVAL 5
 static void
 dvr_input_gap_check(dvr_entry_t *de, dvr_input_gap_t *gap, int media,
-                    int running_disabled, int comm_skip)
+                    int running_disabled, int comm_skip,
+                    time_t real_start, int *initial_checked)
 {
   int64_t now = mclk();
   time_t start, stop, pause;
@@ -1937,6 +1938,21 @@ dvr_input_gap_check(dvr_entry_t *de, dvr_input_gap_t *gap, int media,
         (comm_skip && pause && pause >= start)) {
       memset(gap, 0, sizeof(*gap));
       return;
+    }
+  }
+  /* For clock-scheduled recordings (including XMLTV events without
+   * an EIT running flag), include the wait before the first accepted
+   * packet, excluding warm-up. Never infer a missing start from an
+   * EIT-controlled programme whose actual start is not known here. */
+  if (!*initial_checked && gclk() >= real_start) {
+    *initial_checked = 1;
+    if (running_disabled && gclk() - real_start >= DVR_INPUT_GAP_SECONDS) {
+      if (de->de_input_gaps < UINT32_MAX)
+        de->de_input_gaps++;
+      tvhwarn(LS_DVR, "Recording input gap: %s (%"PRId64" seconds, initial)",
+              lang_str_get(de->de_title, NULL),
+              (int64_t)(gclk() - real_start));
+      gap->active = 1;
     }
   }
   if (gap->last && now - gap->last >= sec2mono(DVR_INPUT_GAP_SECONDS)) {
@@ -1982,6 +1998,7 @@ dvr_thread(void *aux)
   int running_disabled;
   int64_t packets = 0, dts_offset = PTS_UNSET;
   dvr_input_gap_t input_gap = { 0 };
+  int initial_gap_checked = 0;
   time_t now, real_start, start_time = 0, running_start = 0, running_stop = 0;
   char *postproc;
   char ubuf[UUID_HEX_SIZE];
@@ -2060,6 +2077,8 @@ dvr_thread(void *aux)
       dvr_rec_set_state(de, rs, 0);
 
       if ((rs == DVR_RS_COMMERCIAL && comm_skip) || !epg_running) {
+        if (gclk() >= real_start)
+          initial_gap_checked = 1; /* intentional wait or commercial skip */
         memset(&input_gap, 0, sizeof(input_gap));
         if (ss && packets && running_start == 0) {
           dvr_streaming_restart(de, &run);
@@ -2119,7 +2138,8 @@ dvr_thread(void *aux)
         pkt3->pkt_dts -= dts_offset;
         if (pkt3->pkt_pts != PTS_UNSET)
           pkt3->pkt_pts -= dts_offset;
-        dvr_input_gap_check(de, &input_gap, 1, running_disabled, comm_skip);
+        dvr_input_gap_check(de, &input_gap, 1, running_disabled, comm_skip,
+                            real_start, &initial_gap_checked);
         dvr_thread_pkt_stats(de, pkt3, 1);
         muxer_write_pkt(prch->prch_muxer, sm->sm_type, pkt3);
       } else {
@@ -2141,6 +2161,8 @@ dvr_thread(void *aux)
         break;
 
       if ((rs == DVR_RS_COMMERCIAL && comm_skip) || !epg_running) {
+        if (gclk() >= real_start)
+          initial_gap_checked = 1; /* intentional wait or commercial skip */
         memset(&input_gap, 0, sizeof(input_gap));
         if (packets && running_start == 0) {
           dvr_streaming_restart(de, &run);
@@ -2175,7 +2197,8 @@ dvr_thread(void *aux)
         sm2->sm_data = NULL;
         streaming_msg_free(sm2);
       }
-      dvr_input_gap_check(de, &input_gap, 1, running_disabled, comm_skip);
+      dvr_input_gap_check(de, &input_gap, 1, running_disabled, comm_skip,
+                            real_start, &initial_gap_checked);
       dvr_thread_mpegts_stats(de, sm->sm_data);
       muxer_write_pkt(prch->prch_muxer, sm->sm_type, sm->sm_data);
       sm->sm_data = NULL;
@@ -2193,7 +2216,8 @@ dvr_thread(void *aux)
 
     case SMT_STOP:
        if (sm->sm_code != SM_CODE_SOURCE_RECONFIGURED)
-         dvr_input_gap_check(de, &input_gap, 0, running_disabled, comm_skip);
+         dvr_input_gap_check(de, &input_gap, 0, running_disabled, comm_skip,
+                             real_start, &initial_gap_checked);
        if (sm->sm_code == SM_CODE_SOURCE_RECONFIGURED) {
 	 // Subscription is restarting, wait for SMT_START
 	 if (muxing)
@@ -2276,7 +2300,8 @@ fin:
       break;
 
     case SMT_EXIT:
-      dvr_input_gap_check(de, &input_gap, 0, running_disabled, comm_skip);
+      dvr_input_gap_check(de, &input_gap, 0, running_disabled, comm_skip,
+                             real_start, &initial_gap_checked);
       run = 0;
       break;
     }//END of switch statement
