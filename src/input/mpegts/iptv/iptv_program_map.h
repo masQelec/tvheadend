@@ -20,6 +20,7 @@ typedef struct {
   unsigned program, pmt_pid, pcr_pid, valid;
   uint8_t elementary[IPTV_TS_PID_COUNT];
   uint8_t stream_type[IPTV_TS_PID_COUNT];
+  uint8_t private_audio[IPTV_TS_PID_COUNT]; /* DVB descriptor tag, or zero */
 } iptv_program_map_t;
 
 static inline uint32_t
@@ -162,12 +163,51 @@ invalid:
   return -1;
 }
 
+/* Validate descriptor framing; recognize only explicit DVB audio tags.
+ * Conflicting private stream identities remain unsupported. */
+static inline int
+iptv_program_descriptors(const uint8_t *p, size_t n, uint8_t *audio)
+{
+  unsigned tag;
+  size_t len;
+  *audio = 0;
+  while (n) {
+    if (n < 2)
+      return -1;
+    tag = p[0];
+    len = p[1];
+    if (len > n - 2)
+      return -1;
+    if (tag == 0x6a || tag == 0x7a) {
+      size_t required = 1;
+      unsigned flags;
+      if (!len)
+        return -1;
+      flags = p[2];
+      for (unsigned bit = 0x80; bit >= 0x10; bit >>= 1)
+        if (flags & bit)
+          required++;
+      if (tag == 0x7a)
+        for (unsigned bit = 4; bit; bit >>= 1)
+          if (flags & bit)
+            required++;
+      if (len < required || (*audio && *audio != tag))
+        return -1;
+      *audio = tag;
+    }
+    p += len + 2;
+    n -= len + 2;
+  }
+  return 0;
+}
+
 static inline int
 iptv_program_pmt(iptv_program_map_t *m, const uint8_t *p, size_t n)
 {
   iptv_program_map_t next;
   size_t pos, info;
   unsigned count = 0;
+  uint8_t program_audio;
   if (n < 16 || !m->program || !iptv_psi_current_single(p, n, 2) ||
       (((unsigned)p[3] << 8) | p[4]) != m->program)
     goto invalid;
@@ -178,7 +218,8 @@ iptv_program_pmt(iptv_program_map_t *m, const uint8_t *p, size_t n)
   if (next.pcr_pid < 0x10 || next.pcr_pid >= 8191)
     goto invalid;
   pos = 12 + (((size_t)p[10] & 15U) << 8) + p[11];
-  if (pos > n - 4)
+  if (pos > n - 4 ||
+      iptv_program_descriptors(p + 12, pos - 12, &program_audio))
     goto invalid;
   while (pos < n - 4) {
     unsigned pid;
@@ -189,6 +230,11 @@ iptv_program_pmt(iptv_program_map_t *m, const uint8_t *p, size_t n)
     if (pid < 0x10 || pid >= 8191 || pid == next.pmt_pid ||
         next.elementary[pid] || info > n - 4 - pos - 5)
       goto invalid;
+    if (iptv_program_descriptors(p + pos + 5, info,
+                                 &next.private_audio[pid]))
+      goto invalid;
+    if (p[pos] != 0x06)
+      next.private_audio[pid] = 0;
     next.elementary[pid] = 1;
     next.stream_type[pid] = p[pos];
     count++;
@@ -203,6 +249,7 @@ invalid:
   m->valid = 0;
   memset(m->elementary, 0, sizeof(m->elementary));
   memset(m->stream_type, 0, sizeof(m->stream_type));
+  memset(m->private_audio, 0, sizeof(m->private_audio));
   return -1;
 }
 #endif
