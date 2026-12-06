@@ -1882,6 +1882,7 @@ r21_dvr_rotate_fd(muxer_t *muxer, int oldfd, void *opaque)
   field = htsmsg_field_last(de->de_files);
   next = htsmsg_field_get_map(field);
   htsmsg_add_str(next, "g3bd_usb_volume_id", id);
+  htsmsg_add_u32(next, "r21_continuous", 1);
   htsmsg_set_s64(next, "start", gclk());
   if (info) htsmsg_set_msg(next, "info", htsmsg_copy(info));
   htsmsg_set_s64(old, "stop", gclk());
@@ -1889,7 +1890,12 @@ r21_dvr_rotate_fd(muxer_t *muxer, int oldfd, void *opaque)
   htsmsg_delete_field(old, "g3bd_file_open");
   dvr_vfs_refresh_entry(de);
   dvr_entry_changed(de);
-  htsp_dvr_entry_update(de);
+  /* Commit the new file mapping before the writer can emit payload.
+   * Keep the empty registered file on failure; never unlink by path. */
+  if (idnode_save_dvr_now(&de->de_id)) {
+    tvherror(LS_DVR, "R21: unable to persist segment mapping");
+    goto done;
+  }
   result = fd;
   fd = -1;
 done:
@@ -1945,6 +1951,7 @@ dvr_thread_rec_start(dvr_entry_t **_de, streaming_start_t *ss,
     if(code == 0) {
       ret = 1;
       *started = 1;
+      prch = de->de_chain;
       if (prch->prch_muxer->m_config.m_type == MC_PASS) {
         htsmsg_field_t *last = htsmsg_field_last(de->de_files);
         htsmsg_t *file = last ? htsmsg_field_get_map(last) : NULL;

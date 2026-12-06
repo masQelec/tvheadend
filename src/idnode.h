@@ -211,6 +211,7 @@ extern tvh_mutex_t idnode_mutex;
 void idnode_boot(void);
 void idnode_init(void);
 void idnode_save_flush(void);
+int idnode_save_dvr_now(idnode_t *self);
 void idnode_done(void);
 
 static inline void idnode_lock(void)

@@ -128,27 +128,24 @@ hts_settings_buildpath
 /**
  *
  */
-void
-hts_settings_save(htsmsg_t *record, const char *pathfmt, ...)
+static int
+hts_settings_save_internal(htsmsg_t *record, int durable, const char *pathfmt, va_list ap)
 {
   char path[PATH_MAX];
   char tmppath[PATH_MAX + 4];
   int fd;
-  va_list ap;
   htsbuf_queue_t hq;
   htsbuf_data_t *hd;
   int ok, r, pack;
 
   if(settingspath == NULL)
-    return;
+    return -1;
 
   /* Clean the path */
-  va_start(ap, pathfmt);
   _hts_settings_buildpath(path, sizeof(path), pathfmt, ap, settingspath);
-  va_end(ap);
 
   /* Create directories */
-  if (hts_settings_makedirs(path)) return;
+  if (hts_settings_makedirs(path)) return -1;
 
   tvhdebug(LS_SETTINGS, "saving to %s", path);
 
@@ -157,7 +154,7 @@ hts_settings_save(htsmsg_t *record, const char *pathfmt, ...)
   if((fd = tvh_open(tmppath, O_CREAT | O_TRUNC | O_RDWR, S_IRUSR | S_IWUSR)) < 0) {
     tvhalert(LS_SETTINGS, "Unable to create \"%s\" - %s",
 	     tmppath, strerror(errno));
-    return;
+    return -1;
   }
 
   /* Store data */
@@ -191,17 +188,19 @@ hts_settings_save(htsmsg_t *record, const char *pathfmt, ...)
       if (r)
         ok = 0;
     } else {
+      ok = 0;
       tvhalert(LS_SETTINGS, "Unable to pack the configuration data \"%s\"", path);
     }
     free(msgdata);
 #endif
   }
-  close(fd);
+  if (ok && durable && fsync(fd)) ok = 0;
+  if (close(fd)) ok = 0;
 
   /* Move */
   if(ok) {
     r = rename(tmppath, path);
-    if (r && errno == EISDIR) {
+    if (!durable && r && errno == EISDIR) {
       rmtree(path);
       r = rename(tmppath, path);
     }
@@ -209,9 +208,42 @@ hts_settings_save(htsmsg_t *record, const char *pathfmt, ...)
       tvhalert(LS_SETTINGS, "Unable to rename file \"%s\" to \"%s\" - %s",
 	       tmppath, path, strerror(errno));
   
-  /* Delete tmp */
-  } else
+    if (r) { unlink(tmppath); return -1; }
+    if (durable) {
+      char *slash = strrchr(path, '/');
+      if (!slash) return -1;
+      *slash = 0;
+      fd = tvh_open(path, O_RDONLY | O_DIRECTORY, 0);
+      if (fd < 0) return -1;
+      r = fsync(fd);
+      if (close(fd)) r = -1;
+      if (r) return -1;
+    }
+    return 0;
+  } else {
     unlink(tmppath);
+    return -1;
+  }
+}
+
+void
+hts_settings_save(htsmsg_t *record, const char *pathfmt, ...)
+{
+  va_list ap;
+  va_start(ap, pathfmt);
+  hts_settings_save_internal(record, 0, pathfmt, ap);
+  va_end(ap);
+}
+
+int
+hts_settings_save_durable(htsmsg_t *record, const char *pathfmt, ...)
+{
+  int rc;
+  va_list ap;
+  va_start(ap, pathfmt);
+  rc = hts_settings_save_internal(record, 1, pathfmt, ap);
+  va_end(ap);
+  return rc;
 }
 
 /**

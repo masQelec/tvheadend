@@ -1191,7 +1191,7 @@ htsp_build_dvrentry(htsp_connection_t *htsp, dvr_entry_t *de, const char *method
     break;
   case DVR_RECORDING:
     s = "recording";
-    fsize = dvr_get_filesize(de, DVR_FILESIZE_UPDATE);
+    fsize = dvr_get_filesize(de, DVR_FILESIZE_UPDATE | DVR_FILESIZE_TOTAL);
     if (de->de_rec_state == DVR_RS_ERROR ||
        (de->de_rec_state == DVR_RS_PENDING && de->de_last_error != SM_CODE_OK))
     {
@@ -1201,7 +1201,7 @@ htsp_build_dvrentry(htsp_connection_t *htsp, dvr_entry_t *de, const char *method
     break;
   case DVR_COMPLETED:
     s = "completed";
-    fsize = dvr_get_filesize(de, DVR_FILESIZE_UPDATE);
+    fsize = dvr_get_filesize(de, DVR_FILESIZE_UPDATE | DVR_FILESIZE_TOTAL);
     if (fsize < 0)
       error = "File missing";
     else if(!dvr_entry_is_completed_ok(de))
@@ -3182,7 +3182,7 @@ r21_htsp_open_segments(htsp_connection_t *htsp, dvr_entry_t *de)
   char *path = NULL;
   htsmsg_t *rep;
   htsp_file_t *hf;
-  int fd = -1, rc;
+  int fd = -1, rc, continuous = 1;
   idnode_uuid_as_str(&de->de_id, uuid);
   HTSMSG_FOREACH(field, de->de_files) count++;
   if (count < 2 || count > 128)
@@ -3207,6 +3207,8 @@ r21_htsp_open_segments(htsp_connection_t *htsp, dvr_entry_t *de)
       path = strdup(name);
       if (!path) goto fail;
     }
+    if (i && !htsmsg_get_u32_or_default(file, "r21_continuous", 0))
+      continuous = 0;
     segments[i].fd = fd;
     segments[i].size = st.st_size;
     i++;
@@ -3214,7 +3216,14 @@ r21_htsp_open_segments(htsp_connection_t *htsp, dvr_entry_t *de)
   }
   if (r21_view_init(&view, segments, count)) goto fail;
   tvh_mutex_unlock(&global_lock);
-  rc = r21_ts_index(segments, count, offsets);
+  /* True uninterrupted rotations preserve the original stream bytes.
+   * Older/restarted recordings still need the validated full CC scan. */
+  if (continuous) {
+    memset(offsets, 0, count * R21_PID_COUNT);
+    rc = 0;
+  } else {
+    rc = r21_ts_index(segments, count, offsets);
+  }
   tvh_mutex_lock(&global_lock);
   de = dvr_entry_find_by_id(id);
   if (rc || !de || de->de_sched_state != DVR_COMPLETED ||
@@ -3228,7 +3237,10 @@ r21_htsp_open_segments(htsp_connection_t *htsp, dvr_entry_t *de)
     const char *name = file ? htsmsg_get_str(file, "filename") : NULL;
     const char *token = file ? htsmsg_get_str(file, "g3bd_usb_volume_id") : NULL;
     struct stat pinned, now;
-    if (!name || j >= count) goto fail;
+    if (!name || j >= count ||
+        htsmsg_get_u32_or_default(file, "g3bd_file_open", 0) ||
+        (continuous && j && !htsmsg_get_u32_or_default(file, "r21_continuous", 0)))
+      goto fail;
     if (token || !strncmp(name, "/var/media/", 11))
       fd = r21_htsp_open_usb_file(name, token);
     else

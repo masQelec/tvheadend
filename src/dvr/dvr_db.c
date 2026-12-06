@@ -3633,6 +3633,8 @@ dvr_entry_class_save(idnode_t *self, char *filename, size_t fsize)
             htsmsg_add_str(c, "g3bd_usb_volume_id", usb_token);
           if (htsmsg_get_u32_or_default(e, "g3bd_file_open", 0) == 1)
             htsmsg_add_u32(c, "g3bd_file_open", 1);
+          if (htsmsg_get_u32_or_default(e, "r21_continuous", 0) == 1)
+            htsmsg_add_u32(c, "r21_continuous", 1);
           if (info)
             htsmsg_add_msg(c, "info", htsmsg_copy(info));
           if (!htsmsg_get_s64(e, "start", &s64))
@@ -4452,7 +4454,7 @@ dvr_entry_class_filesize_get(void *o)
   dvr_entry_t *de = (dvr_entry_t *)o;
   if (de->de_sched_state == DVR_COMPLETED ||
       de->de_sched_state == DVR_RECORDING) {
-    size = dvr_get_filesize(de, DVR_FILESIZE_UPDATE);
+    size = dvr_get_filesize(de, DVR_FILESIZE_UPDATE | DVR_FILESIZE_TOTAL);
     if (size < 0)
       size = 0;
   } else
@@ -5507,6 +5509,8 @@ dvr_get_filesize(dvr_entry_t *de, int flags)
       else
         size = htsmsg_get_s64_or_default(m, "size", -1);
       if (filename && size >= 0) {
+        if ((flags & DVR_FILESIZE_TOTAL) && size > INT64_MAX - res)
+          return -1;
         res = (flags & DVR_FILESIZE_TOTAL) ? (res + size) : size;
         first = 0;
       }

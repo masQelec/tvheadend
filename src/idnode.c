@@ -50,6 +50,9 @@ static TAILQ_HEAD(,idnode_save) idnodes_save;
 static tvh_cond_t save_cond;
 static tvh_cond_t save_flush_cond;
 static int        save_flush_requested; /* protected by global_lock */
+/* Serialize DVR snapshots with the worker without waiting for global_lock
+ * while holding this mutex. Lock order: global_lock, then DVR save mutex. */
+static tvh_mutex_t dvr_save_mutex = TVH_THREAD_MUTEX_INITIALIZER;
 static pthread_t  save_tid;
 static int        save_running;
 static mtimer_t   save_timer;
@@ -1198,6 +1201,23 @@ idnode_save_queue ( idnode_t *self )
   self->in_save = ise;
 }
 
+/* Caller holds global_lock. Restrict synchronous saves to DVR entries. */
+int
+idnode_save_dvr_now(idnode_t *self)
+{
+  char filename[PATH_MAX];
+  htsmsg_t *m = idnode_savefn(self, filename, sizeof(filename));
+  int rc = -1;
+  if (!m) return -1;
+  if (!strncmp(filename, "dvr/log/", 8)) {
+    tvh_mutex_lock(&dvr_save_mutex);
+    rc = hts_settings_save_durable(m, "%s", filename);
+    tvh_mutex_unlock(&dvr_save_mutex);
+  }
+  htsmsg_destroy(m);
+  return rc;
+}
+
 void
 idnode_save_check ( idnode_t *self, int weak )
 {
@@ -1216,7 +1236,10 @@ idnode_save_check ( idnode_t *self, int weak )
 
   m = idnode_savefn(self, filename, sizeof(filename));
   if (m) {
+    int dvr = !strncmp(filename, "dvr/log/", 8);
+    if (dvr) tvh_mutex_lock(&dvr_save_mutex);
     hts_settings_save(m, "%s", filename);
+    if (dvr) tvh_mutex_unlock(&dvr_save_mutex);
     htsmsg_destroy(m);
   }
 }
@@ -1978,12 +2001,15 @@ save_thread ( void *aux )
       m = idnode_savefn(ise->ise_node, filename, sizeof(filename));
       ise->ise_node->in_save = NULL;
       TAILQ_REMOVE(&idnodes_save, ise, ise_link);
+      int dvr = m && !strncmp(filename, "dvr/log/", 8);
+      if (dvr) tvh_mutex_lock(&dvr_save_mutex);
       tvh_mutex_unlock(&global_lock);
       free(ise);
       if (m) {
         hts_settings_save(m, "%s", filename);
         htsmsg_destroy(m);
       }
+      if (dvr) tvh_mutex_unlock(&dvr_save_mutex);
       tvh_mutex_lock(&global_lock);
     }
 lnotifygo:
@@ -2021,12 +2047,15 @@ lnotifygo:
     m = idnode_savefn(ise->ise_node, filename, sizeof(filename));
     ise->ise_node->in_save = NULL;
     TAILQ_REMOVE(&idnodes_save, ise, ise_link);
+    int dvr = m && !strncmp(filename, "dvr/log/", 8);
+    if (dvr) tvh_mutex_lock(&dvr_save_mutex);
     tvh_mutex_unlock(&global_lock);
     free(ise);
     if (m) {
       hts_settings_save(m, "%s", filename);
       htsmsg_destroy(m);
     }
+    if (dvr) tvh_mutex_unlock(&dvr_save_mutex);
     tvh_mutex_lock(&global_lock);
   }
 
