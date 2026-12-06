@@ -98,6 +98,21 @@ static const char *get_url
 
   if (url == NULL)
     return rel;
+  /* Preserve explicit URI schemes, including unsupported ones, so the
+   * consumer can reject them instead of accepting a rewritten HTTP path.
+   * A colon in a later path component is not a URI scheme. */
+  {
+    const unsigned char *s = (const unsigned char *)rel;
+    if ((*s >= 'A' && *s <= 'Z') || (*s >= 'a' && *s <= 'z')) {
+      for (s++; (*s >= 'A' && *s <= 'Z') ||
+                (*s >= 'a' && *s <= 'z') ||
+                (*s >= '0' && *s <= '9') ||
+                *s == '+' || *s == '-' || *s == '.'; s++)
+        ;
+      if (*s == ':')
+        return rel;
+    }
+  }
   if ((l = is_full_url(url)) == 0 || is_full_url(rel))
     return rel;
 
