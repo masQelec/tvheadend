@@ -342,7 +342,7 @@ iptv_http_reconnect ( http_client_t *hc, const char *url )
     if (r < 0)
       tvherror(LS_IPTV, "cannot reopen http client: %d'", r);
   } else {
-    tvherror(LS_IPTV, "m3u url invalid '%s'", url);
+    tvherror(LS_IPTV, "HLS: invalid playlist URL");
   }
   urlreset(&u);
 }
@@ -461,10 +461,10 @@ url:
         goto end;
       }
       if (memcmp(s, "../", strlen("../")) == 0) {
-        tvhtrace(LS_IPTV, "KEY URI: relative URL detected (%s), rewriting it", s);
+        tvhtrace(LS_IPTV, "HLS: rewriting relative key URI");
         absolute_key_url = merge_absolute_and_relative_urls(url, s);
         s = absolute_key_url;
-        tvhtrace(LS_IPTV, "new KEY URI: '%s'", s);
+        tvhtrace(LS_IPTV, "HLS: key URI resolved");
       }
       hp->hls_encrypted = 1;
       if (strcmp(hp->hls_key_url ?: "", s)) {
@@ -477,7 +477,7 @@ url:
         sbuf_reset(&hp->key_sbuf, 32);
       }
     }
-    tvhtrace(LS_IPTV, "m3u url: '%s'", url);
+    tvhtrace(LS_IPTV, "HLS: playlist URI resolved");
     if (url == NULL) {
       tvherror(LS_IPTV, "m3u contents parsing failed");
       goto fin;

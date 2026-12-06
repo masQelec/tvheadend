@@ -375,7 +375,8 @@ iptv_input_start_mux ( mpegts_input_t *mi, mpegts_mux_instance_t *mmi, int weigh
   } else {
 
     if (urlparse(raw ?: "", &url)) {
-      tvherror(LS_IPTV, "%s - invalid URL [%s]", im->mm_nicename, raw);
+      tvherror(LS_IPTV, "IPTV mux %s: invalid input URL",
+               idnode_uuid_as_str(&im->mm_id, (char[UUID_HEX_SIZE]){0}));
       urlreset(&url);
       return ret;
     }
@@ -386,7 +387,8 @@ iptv_input_start_mux ( mpegts_input_t *mi, mpegts_mux_instance_t *mmi, int weigh
   /* Find scheme handler */
   ih = iptv_handler_find(scheme ?: "");
   if (!ih) {
-    tvherror(LS_IPTV, "%s - unsupported scheme [%s]", im->mm_nicename, scheme ?: "none");
+    tvherror(LS_IPTV, "IPTV mux %s: unsupported input scheme",
+             idnode_uuid_as_str(&im->mm_id, (char[UUID_HEX_SIZE]){0}));
     urlreset(&url);
     return ret;
   }

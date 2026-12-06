@@ -384,7 +384,10 @@ iptv_mux_display_name ( mpegts_mux_t *mm, char *buf, size_t len )
   if(im->mm_iptv_muxname) {
     strlcpy(buf, im->mm_iptv_muxname, len);
   } else if(im->mm_iptv_url_sane) {
-    strlcpy(buf, im->mm_iptv_url_sane, len);
+    /* The URL may contain credentials in userinfo, path or query.
+     * A display name is also consumed by logging and status APIs. */
+    char uuid[UUID_HEX_SIZE];
+    snprintf(buf, len, "IPTV mux %s", idnode_uuid_as_str(&mm->mm_id, uuid));
   } else {
     *buf = 0;
   }
