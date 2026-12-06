@@ -998,6 +998,7 @@ const idclass_t iptv_auto_network_class = {
       .desc     = N_("Time (in minutes) to re-fetch the playlist."),
       .off      = offsetof(iptv_network_t, in_refetch_period),
       .def.i    = 60,
+      .notify   = iptv_auto_network_class_notify_url,
       .opts     = PO_ADVANCED
     },
     {
