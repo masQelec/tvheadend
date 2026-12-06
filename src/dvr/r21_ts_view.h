@@ -11,6 +11,10 @@
 static inline int
 r21_ts_index(const r21_segment_t *segments, size_t count, uint8_t *offsets)
 {
+  if (!segments || !count || !offsets || count > SIZE_MAX / R21_PID_COUNT) {
+    errno = EINVAL;
+    return -1;
+  }
   r21_ts_cc_t *state = calloc(1, sizeof(*state));
   uint8_t *buf = malloc(188 * 512);
   size_t i;
@@ -61,7 +65,7 @@ r21_ts_read(r21_segment_view_t *view, const uint8_t *offsets,
     if (lo < hi) {
       int64_t p = lo - (lo - base) % 188;
       for (; p < hi; ) {
-        if (p + 3 >= lo && p + 3 < hi) {
+        if (hi - p > 3 && p + 3 >= lo) {
           uint8_t header[4];
           if (p >= lo) {
             memcpy(header, out + (size_t)(p - pos), 4);
