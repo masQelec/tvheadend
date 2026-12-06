@@ -24,6 +24,10 @@ typedef struct {
   size_t capacity, head, used;
   uint64_t serial;
   uint64_t active[IPTV_TS_PID_COUNT];
+  size_t remaining[IPTV_TS_PID_COUNT];
+  uint8_t header[IPTV_TS_PID_COUNT][6];
+  uint8_t header_size[IPTV_TS_PID_COUNT];
+  uint8_t bounded[IPTV_TS_PID_COUNT];
   uint8_t selected[IPTV_TS_PID_COUNT];
   uint8_t last_cc[IPTV_TS_PID_COUNT];
   uint8_t have_cc[IPTV_TS_PID_COUNT];
@@ -66,6 +70,8 @@ iptv_pes_finish(iptv_pes_queue_t *q, unsigned pid, unsigned drop)
     }
   }
   q->active[pid] = 0;
+  q->remaining[pid] = 0;
+  q->header_size[pid] = q->bounded[pid] = 0;
 }
 
 /* Return 1 when full, without consuming the packet or changing state.
@@ -91,7 +97,8 @@ iptv_pes_push(iptv_pes_queue_t *q, const uint8_t p[IPTV_TS_SIZE])
     q->last_cc[pid] = t.cc;
     q->have_cc[pid] = 1;
     if (t.payload && t.pusi && !t.tei && !t.scrambled) {
-      iptv_pes_finish(q, pid, 0);
+      iptv_pes_finish(q, pid, q->header_size[pid] < 6 ||
+                      (q->bounded[pid] && q->remaining[pid] != 0));
       if (++q->serial == 0)
         ++q->serial;
       q->active[pid] = q->serial;
@@ -114,6 +121,29 @@ iptv_pes_push(iptv_pes_queue_t *q, const uint8_t p[IPTV_TS_SIZE])
     s->state = 1;
   }
   q->used++;
+  if (s->state == 1 && t.payload) {
+    const uint8_t *data = p + t.payload_offset;
+    size_t n = IPTV_TS_SIZE - t.payload_offset;
+    while (n && q->header_size[pid] < 6) {
+      q->header[pid][q->header_size[pid]++] = *data++;
+      n--;
+      if (q->header_size[pid] == 6) {
+        const uint8_t *h = q->header[pid];
+        if (h[0] || h[1] || h[2] != 1) {
+          iptv_pes_finish(q, pid, 1);
+          return 0;
+        }
+        q->remaining[pid] = ((unsigned)h[4] << 8) | h[5];
+        q->bounded[pid] = q->remaining[pid] != 0;
+      }
+    }
+    if (q->bounded[pid]) {
+      if (n >= q->remaining[pid])
+        iptv_pes_finish(q, pid, 0);
+      else
+        q->remaining[pid] -= n;
+    }
+  }
   return 0;
 }
 
