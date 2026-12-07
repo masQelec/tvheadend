@@ -67,6 +67,9 @@ typedef struct pass_muxer {
   int pm_start_wait;
   int pm_start_pid;
   int pm_start_hevc;
+  int pm_start_codec_mismatch;
+  int pm_start_codec_pending;
+  int pm_start_codec_blocked;
   unsigned pm_start_sets;
   unsigned pm_start_zeros;
   int pm_start_nal;
@@ -80,6 +83,7 @@ typedef struct pass_muxer {
   size_t pm_start_backup_len;
   size_t pm_start_backup_capacity;
   int pm_start_degraded;
+  int pm_start_replaying;
   uint8_t pm_start_audio[PASS_PID_COUNT / 8];
   uint8_t pm_start_audio_seen[PASS_PID_COUNT / 8];
 
@@ -110,6 +114,9 @@ pass_muxer_write(muxer_t *m, const void *data, size_t size);
 
 static void
 pass_muxer_start_finish(pass_muxer_t *pm, int synchronized, const char *reason);
+
+static void
+pass_muxer_start_reset(pass_muxer_t *pm);
 
 static uint16_t
 pass_muxer_map_pid(const pass_muxer_t *pm, uint16_t pid)
@@ -388,6 +395,18 @@ pass_muxer_pat_cb(mpegts_psi_table_t *mt, const uint8_t *buf, int len)
  *
  */
 static void
+pass_muxer_start_reject_pmt(pass_muxer_t *pm)
+{
+  if (!pm->pm_start_codec_pending)
+    return;
+  pm->pm_start_codec_pending = 0;
+  pm->pm_start_codec_blocked = 1;
+  pass_muxer_start_reset(pm);
+  tvhwarn(LS_PASS,
+          "IPTV recording: contradictory startup PMT, recovery disabled");
+}
+
+static void
 pass_muxer_pmt_cb(mpegts_psi_table_t *mt, const uint8_t *buf, int len)
 {
   pass_muxer_t *pm;
@@ -395,8 +414,11 @@ pass_muxer_pmt_cb(mpegts_psi_table_t *mt, const uint8_t *buf, int len)
   uint8_t present[8192 / 8] = { 0 };
   uint16_t sid, pid;
   int l, ol, i;
+  int startup_video_type = -1;
   const streaming_start_component_t *ssc;
 
+  if (len < 12 || !(buf[5] & 1))
+    return;
   memcpy(out, buf, ol = 3);
   buf += ol;
   len -= ol;
@@ -416,6 +438,7 @@ pass_muxer_pmt_cb(mpegts_psi_table_t *mt, const uint8_t *buf, int len)
   if (pid != pm->pm_ss->ss_pcr_pid) {
     tvhdebug(LS_PASS, "%s: defer PMT: PCR PID %d != current %d",
              pm->pm_filename ?: "Pass muxer", pid, pm->pm_ss->ss_pcr_pid);
+    pass_muxer_start_reject_pmt(pm);
     return;
   }
 
@@ -454,6 +477,9 @@ pass_muxer_pmt_cb(mpegts_psi_table_t *mt, const uint8_t *buf, int len)
         break;
     }
     if (i < pm->pm_ss->ss_num_components) {
+      if (pm->pm_start_wait &&
+          pid == pm->pm_start_pid)
+        startup_video_type = buf[0];
       memcpy(out + ol, buf, 5 + l);
       pid = pass_muxer_map_pid(pm, pid);
       out[ol + 1] = (out[ol + 1] & 0xe0) | (pid >> 8);
@@ -464,10 +490,6 @@ pass_muxer_pmt_cb(mpegts_psi_table_t *mt, const uint8_t *buf, int len)
     buf += 5 + l;
     len -= 5 + l;
   }
-
-  /* The PMT and streaming start may arrive in either order on a PID change. */
-  if (ol == 12)
-    return;
 
   /* A partial overlap (for example unchanged teletext) is not sufficient.
    * Check selected ES, rather than rejecting unselected broadcast data PIDs.
@@ -482,7 +504,39 @@ pass_muxer_pmt_cb(mpegts_psi_table_t *mt, const uint8_t *buf, int len)
     if (!(present[pid / 8] & (1 << (pid % 8)))) {
       tvhdebug(LS_PASS, "%s: defer PMT: selected PID %d is absent",
                pm->pm_filename ?: "Pass muxer", pid);
+      pass_muxer_start_reject_pmt(pm);
       return;
+    }
+  }
+
+  /* The PMT and streaming start may arrive in either order on a PID change. */
+  if (ol == 12 || len)
+    return;
+
+  /*
+   * Only a complete current PMT may authorize a startup
+   * codec transition. Contradictions permanently disable
+   * the special recovery path for this recording startup.
+   */
+  if (pm->pm_start_wait && !pm->pm_start_codec_blocked &&
+      startup_video_type >= 0) {
+    int expected = pm->pm_start_hevc ? 0x24 : 0x1b;
+    int announced = startup_video_type == 0x24 ? SCT_HEVC :
+                    startup_video_type == 0x1b ? SCT_H264 :
+                    SCT_NONE;
+
+    if (pm->pm_start_codec_pending) {
+      if (announced != pm->pm_start_codec_pending)
+        pass_muxer_start_reject_pmt(pm);
+    } else if (startup_video_type != expected &&
+               announced != SCT_NONE) {
+      pm->pm_start_codec_mismatch = 1;
+      if (!pm->pm_start_backup_len && !pm->pm_start_len) {
+        pm->pm_start_codec_pending = announced;
+        tvhdebug(LS_PASS,
+                 "IPTV recording: startup codec transition pending pid=%d type=0x%02x",
+                 pm->pm_start_pid, startup_video_type);
+      }
     }
   }
 
@@ -742,18 +796,125 @@ pass_muxer_mime(muxer_t* m, const struct streaming_start *ss)
 /**
  * Generate the pmt and pat from a streaming start message
  */
+
+/*
+ * Metadata-only streaming START updates must not abandon an
+ * in-progress video access-point search. Require the same ordered
+ * component identities and PID mapping inputs before retaining
+ * buffered transport packets.
+ *
+ * Resolution, aspect ratio and frame duration may become known
+ * after the initial START without changing the transport map.
+ */
+static int
+pass_muxer_start_map_matches(const streaming_start_t *old,
+                             const streaming_start_t *new,
+                             int codec_pid, int codec_type)
+{
+  const streaming_start_component_t *a, *b;
+  int i;
+
+  if (!old || !new ||
+      old->ss_service_id != new->ss_service_id ||
+      old->ss_pmt_pid != new->ss_pmt_pid ||
+      old->ss_pcr_pid != new->ss_pcr_pid ||
+      old->ss_si.si_tsid != new->ss_si.si_tsid ||
+      old->ss_si.si_onid != new->ss_si.si_onid ||
+      old->ss_num_components != new->ss_num_components)
+    return 0;
+
+  for (i = 0; i < old->ss_num_components; i++) {
+    a = &old->ss_components[i];
+    b = &new->ss_components[i];
+
+    if (a->es_index != b->es_index ||
+        a->es_pid != b->es_pid ||
+        (a->es_type != b->es_type &&
+         !(a->es_pid == codec_pid &&
+           b->es_type == codec_type &&
+           ((a->es_type == SCT_H264 && codec_type == SCT_HEVC) ||
+            (a->es_type == SCT_HEVC && codec_type == SCT_H264)))) ||
+        a->ssc_disabled != b->ssc_disabled ||
+        a->ssc_muxer_disabled != b->ssc_muxer_disabled ||
+        a->es_audio_type != b->es_audio_type ||
+        a->es_parent_pid != b->es_parent_pid ||
+        a->es_composition_id != b->es_composition_id ||
+        a->es_ancillary_id != b->es_ancillary_id ||
+        memcmp(a->es_lang, b->es_lang, sizeof(a->es_lang)))
+      return 0;
+  }
+
+  return 1;
+}
+
+static int
+pass_muxer_start_map_compatible(const streaming_start_t *old,
+                                const streaming_start_t *new)
+{
+  return pass_muxer_start_map_matches(old, new, -1, SCT_NONE);
+}
+
+static int
+pass_muxer_start_codec_confirmed(pass_muxer_t *pm,
+                                 const streaming_start_t *ss)
+{
+  int i;
+
+  if (!pm->pm_start_wait || !pm->pm_start_codec_pending ||
+      pm->pm_start_codec_blocked ||
+      !pass_muxer_start_map_matches(pm->pm_ss, ss,
+                                    pm->pm_start_pid,
+                                    pm->pm_start_codec_pending))
+    return 0;
+
+  for (i = 0; i < ss->ss_num_components; i++)
+    if (ss->ss_components[i].es_pid == pm->pm_start_pid &&
+        ss->ss_components[i].es_type == pm->pm_start_codec_pending &&
+        !ss->ss_components[i].ssc_disabled)
+      return 1;
+
+  return 0;
+}
+
+static void
+pass_muxer_write_ts_bytes(muxer_t *m, const uint8_t *src, size_t write_len);
+
+static void
+pass_muxer_write_ts(muxer_t *m, const uint8_t *p, size_t left);
+
 static int
 pass_muxer_reconfigure(muxer_t* m, const struct streaming_start *ss)
 {
   pass_muxer_t *pm = (pass_muxer_t*)m;
   const streaming_start_component_t *ssc;
   int i;
+  int keep_start = pm->pm_start_wait &&
+    pass_muxer_start_map_compatible(pm->pm_ss, ss);
+  int recover_start = !keep_start &&
+    pass_muxer_start_codec_confirmed(pm, ss);
+  int had_pat = pm->pm_start_pat;
+  int had_pmt = pm->pm_start_pmt;
 
-  /* Buffered packets belong to the old PID generation. Flush with
-   * the old map before changing components; never reinterpret them. */
-  if (pm->pm_start_wait && pm->pm_ss)
+  /*
+   * Keep the original deadline, backup and access-point parser
+   * state for metadata-only updates. Genuine map changes must
+   * still flush with the previous generation.
+   */
+  if (recover_start) {
+    tvhdebug(LS_PASS,
+             "IPTV recording: startup codec confirmed, replaying %zu buffered bytes",
+             pm->pm_start_backup_len);
+  } else if (keep_start)
+    tvhdebug(LS_PASS, "IPTV recording: compatible startup reconfiguration");
+  else if (pm->pm_start_wait && pm->pm_ss) {
+    tvhwarn(LS_PASS,
+            "IPTV recording: incompatible startup reconfiguration codec_mismatch=%d backup=%zu",
+            pm->pm_start_codec_mismatch,
+            pm->pm_start_backup_len);
     pass_muxer_start_finish(pm, 0, "reconfigure");
-  if (pm->pm_start_wait) {
+  }
+
+  if (pm->pm_start_wait && !keep_start) {
     memset(pm->pm_start_audio, 0, sizeof(pm->pm_start_audio));
     pm->pm_start_len = 0;
     pm->pm_start_sets = pm->pm_start_zeros = 0;
@@ -793,7 +954,8 @@ pass_muxer_reconfigure(muxer_t* m, const struct streaming_start *ss)
   pm->pm_rewrite_nit = !!pm->m_config.u.pass.m_rewrite_nit;
   pm->pm_rewrite_eit = !!pm->m_config.u.pass.m_rewrite_eit;
 
-  pass_muxer_update_pid_map(pm, ss);
+  if (!keep_start && !recover_start)
+    pass_muxer_update_pid_map(pm, ss);
 
   for(i=0; i < ss->ss_num_components; i++) {
     ssc = &ss->ss_components[i];
@@ -823,6 +985,23 @@ pass_muxer_reconfigure(muxer_t* m, const struct streaming_start *ss)
     /* Reset input assembly, but keep the output continuity counter. */
     dvb_table_parse_reinit_input(&pm->pm_pmt);
     pm->pm_pmt.mt_pid = pm->pm_pmt_pid;
+  }
+
+  if (recover_start) {
+    uint8_t *backup = pm->pm_start_backup;
+
+    pm->pm_start_codec_pending = 0;
+    pm->pm_start_codec_mismatch = 0;
+    pm->pm_start_pat = had_pat;
+    pm->pm_start_pmt = had_pmt;
+
+    if (pm->pm_start_backup_len) {
+      pm->pm_start_replaying = 1;
+      pass_muxer_write_ts(m, backup, pm->pm_start_backup_len);
+      pm->pm_start_replaying = 0;
+      if (!pm->pm_start_wait)
+        free(backup);
+    }
   }
 
   return 0;
@@ -1311,18 +1490,20 @@ pass_muxer_start_finish(pass_muxer_t *pm, int synchronized, const char *reason)
     len -= chunk;
   }
   free(pm->pm_start_buf);
-  free(pm->pm_start_backup);
+  /* The caller owns the replay input until its last packet is written. */
+  if (!pm->pm_start_replaying)
+    free(pm->pm_start_backup);
   pm->pm_start_buf = pm->pm_start_backup = NULL;
   pm->pm_start_len = pm->pm_start_backup_len = 0;
   pm->pm_start_backup_capacity = 0;
 }
 
 static void
-pass_muxer_write_ts(muxer_t *m, pktbuf_t *pb)
+pass_muxer_write_ts(muxer_t *m, const uint8_t *p, size_t left)
 {
   pass_muxer_t *pm = (pass_muxer_t *)m;
-  const uint8_t *p = pktbuf_ptr(pb), *payload;
-  size_t left = pktbuf_len(pb), off;
+  const uint8_t *payload;
+  size_t off;
   int pid, afc, cc, result, start;
 
   if (!pm->pm_start_wait) {
@@ -1347,32 +1528,40 @@ pass_muxer_write_ts(muxer_t *m, pktbuf_t *pb)
     pid = ((p[1] & 0x1f) << 8) | p[2];
     /* Write only programme tables while seeking. They use the normal
      * rewrite path and are never duplicated in the candidate buffer. */
-    if (pid == DVB_PAT_PID || pid == pm->pm_pmt_pid) {
+    if (pid == DVB_PAT_PID || pid == pm->pm_pmt_pid ||
+        (pid == DVB_SDT_PID && !pm->pm_start_backup_len &&
+         pid != pm->pm_start_pid &&
+         !(pm->pm_start_audio[pid / 8] & (1U << (pid % 8))))) {
       pass_muxer_write_ts_bytes(m, p, 188);
       goto next;
     }
-    if (pm->pm_start_backup_len > pm->pm_start_backup_capacity - 188) {
-      size_t capacity = MIN(pm->pm_start_backup_capacity * 2,
-                            (size_t)PASS_START_BACKUP_MAX);
-      uint8_t *backup;
-      if (capacity <= pm->pm_start_backup_capacity) {
-        pass_muxer_start_finish(pm, 0, "capacity");
-        break;
+    if (!pm->pm_start_replaying) {
+      if (pm->pm_start_backup_len > pm->pm_start_backup_capacity - 188) {
+        size_t capacity = MIN(pm->pm_start_backup_capacity * 2,
+                              (size_t)PASS_START_BACKUP_MAX);
+        uint8_t *backup;
+        if (capacity <= pm->pm_start_backup_capacity) {
+          pass_muxer_start_finish(pm, 0, "capacity");
+          break;
+        }
+        backup = realloc(pm->pm_start_backup, capacity);
+        if (!backup) {
+          /* realloc failure preserves the old allocation. Flush it and
+           * let the normal write path consume the current packet once. */
+          pass_muxer_start_finish(pm, 0, "allocation");
+          break;
+        }
+        pm->pm_start_backup = backup;
+        pm->pm_start_backup_capacity = capacity;
+        tvhdebug(LS_PASS, "IPTV recording: startup backup grown to %zu bytes",
+                 capacity);
       }
-      backup = realloc(pm->pm_start_backup, capacity);
-      if (!backup) {
-        /* realloc failure preserves the old allocation. Flush it and
-         * let the normal write path consume the current packet once. */
-        pass_muxer_start_finish(pm, 0, "allocation");
-        break;
-      }
-      pm->pm_start_backup = backup;
-      pm->pm_start_backup_capacity = capacity;
-      tvhdebug(LS_PASS, "IPTV recording: startup backup grown to %zu bytes",
-               capacity);
+      memcpy(pm->pm_start_backup + pm->pm_start_backup_len, p, 188);
+      pm->pm_start_backup_len += 188;
     }
-    memcpy(pm->pm_start_backup + pm->pm_start_backup_len, p, 188);
-    pm->pm_start_backup_len += 188;
+    if (pm->pm_start_codec_pending ||
+        pm->pm_start_codec_blocked)
+      goto next;
     if (pid != pm->pm_start_pid) {
       if (pm->pm_start_len) {
         unsigned bit = 1U << (pid % 8);
@@ -1455,8 +1644,15 @@ next:
     p += 188;
     left -= 188;
   }
-  if (left && !pm->pm_error)
-    pass_muxer_write_ts_bytes(m, p, left);
+  /* A failed replay already wrote the complete backup as fallback. */
+  if (pm->pm_start_replaying && pm->pm_start_degraded)
+    return;
+  while (left && !pm->pm_error) {
+    size_t chunk = pm->pm_start_replaying ? MIN(left, (size_t)(188 * 256)) : left;
+    pass_muxer_write_ts_bytes(m, p, chunk);
+    p += chunk;
+    left -= chunk;
+  }
 }
 
 static int
@@ -1469,7 +1665,7 @@ pass_muxer_write_pkt(muxer_t *m, streaming_message_type_t smt, void *data)
 
   switch(smt) {
   case SMT_MPEGTS:
-    pass_muxer_write_ts(m, pb);
+    pass_muxer_write_ts(m, pktbuf_ptr(pb), pktbuf_len(pb));
     break;
   default:
     //TODO: add support for v4l (MPEG-PS)

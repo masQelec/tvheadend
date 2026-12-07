@@ -1,7 +1,7 @@
 /*
  * IPTV MPEG-TS recovery primitives: standalone C11 regression.
  * cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined \
- *    support/test_iptv_ts_recovery.c -o /tmp/test_r19 && /tmp/test_r19
+ *    support/test_iptv_ts_recovery.c -o /tmp/test_iptv_ts_recovery && /tmp/test_iptv_ts_recovery
  */
 #include <assert.h>
 #include <stdio.h>

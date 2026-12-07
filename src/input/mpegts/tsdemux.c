@@ -302,11 +302,12 @@ ts_flush(mpegts_service_t *t, sbuf_t *sb)
   memset(&sm, 0, sizeof(sm));
   sm.sm_type = SMT_MPEGTS;
   sm.sm_data = pb;
+  /* Let testing subscriptions send START before the first TS batch. */
+  service_set_streaming_status_flags((service_t *)t, TSS_PACKETS);
   streaming_service_deliver((service_t *)t, streaming_msg_clone(&sm));
 
   pktbuf_ref_dec(pb);
 
-  service_set_streaming_status_flags((service_t *)t, TSS_PACKETS);
   t->s_streaming_live |= TSS_LIVE;
 
   sbuf_reset(sb, 2*TS_REMUX_BUFSIZE);

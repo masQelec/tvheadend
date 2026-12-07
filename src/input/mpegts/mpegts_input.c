@@ -1206,7 +1206,7 @@ mpegts_input_terminal ( mpegts_mux_instance_t *mmi, sbuf_t *sb, int reason )
 {
   mpegts_mux_t *mm = mmi->mmi_mux;
   mpegts_packet_t *mp;
-  int len = ts_sync_count(sb->sb_data, sb->sb_ptr);
+  int len = sb->sb_ptr >= 188 ? ts_sync_count(sb->sb_data, sb->sb_ptr) : 0;
 
   if (len > 0) {
     mp = calloc(1, sizeof(*mp) + len);
@@ -1263,6 +1263,15 @@ retry:
     ++tsb;
     ++off;
   }
+
+  /*
+   * Explicit flush: keep an aligned residual run shorter
+   * than the normal five-packet synchronization window.
+   * Do not scan for a new alignment in an arbitrary tail.
+   */
+  if ((flags & MPEGTS_DATA_CC_RESTART) &&
+      len < MIN_TS_SYN && len >= 188)
+    len2 = ts_sync_count(tsb, len);
 
   // Note: we check for sync here so that the buffer can always be
   //       processed in its entirety inside the processing thread
@@ -1776,6 +1785,9 @@ mpegts_input_thread ( void * p )
          * The owner retains its reference until it calls unsubscribe. */
         for (svc = LIST_FIRST(&mm->mm_transports); svc; svc = next) {
           next = LIST_NEXT(svc, s_active_link);
+          tvh_mutex_lock(&svc->s_stream_mutex);
+          ts_remux_flush((mpegts_service_t *)svc);
+          tvh_mutex_unlock(&svc->s_stream_mutex);
           subscription_terminal_service(svc, mp->mp_terminal_reason);
         }
         if (mm->mm_active)
