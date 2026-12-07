@@ -26,6 +26,7 @@
 #include <unistd.h>
 #include <string.h>
 #include "atomic.h"
+#include "htsp_server.h"
 #include "notify.h"
 #include "tvhvfs.h"
 
@@ -760,9 +761,9 @@ dvr_vfs_recover_usb_entries(void)
       changed = 1;
     }
     if (changed) {
-      idnode_changed(&de->de_id);
-      if (de->de_in_unsubscribe)
-        htsp_dvr_entry_update(de);
+      /* Refresh availability without rescheduling the recording. */
+      idnode_notify_changed(&de->de_id);
+      htsp_dvr_entry_update(de);
       recovered++;
     }
   }
