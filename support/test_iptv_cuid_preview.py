@@ -2,6 +2,7 @@
 """Exercise the native CUID plan against a Tvheadend binary in a network namespace."""
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -24,7 +25,7 @@ def playlist(entries):
     return "\n".join(lines) + "\n"
 
 
-def review(binary, port, before, expected_count, cases, *, check_timer=False, transport_origin=None):
+def review(binary, port, before, expected_count, cases, *, check_timer=False, transport_origin=None, rejected_cases=()):
     with tempfile.TemporaryDirectory() as work:
         root = Path(work)
         source = root / "playlist.m3u"
@@ -76,6 +77,15 @@ def review(binary, port, before, expected_count, cases, *, check_timer=False, tr
                 request = {"uuid": NETWORK, "playlist": candidate}
                 if transport_origin is not None:
                     request["transport_origin"] = transport_origin
+                outcome = api("mpegts/network/preview_playlist", request)
+                for key, value in checks.items():
+                    assert outcome.get(key) == value, (label, key, outcome)
+                assert snapshot() == initial, (label, "preview changed persisted identities")
+                print(label, outcome)
+
+            for label, candidate, decisions, checks in rejected_cases:
+                request = {"uuid": NETWORK, "playlist": candidate, "transport_origin": transport_origin,
+                           "reject_matches": json.dumps(decisions)}
                 outcome = api("mpegts/network/preview_playlist", request)
                 for key, value in checks.items():
                     assert outcome.get(key) == value, (label, key, outcome)
@@ -184,6 +194,23 @@ def main():
     review(binary, args.port, playlist(duplicated), 3,
            [("ambiguous_transport_source", playlist(before), {"reason": "duplicate_transport_key"})],
            transport_origin=origin)
+    original = playlist([(101, "Alpha", "EPG1", "account/1.ts"),
+                         (102, "Beta", "EPG2", "account/2.ts")])
+    replacement = playlist([(101, "Beta", "EPG2", "account/1.m3u8")])
+    decisions = {"old_sha256": hashlib.sha256(original.encode()).hexdigest(),
+                 "new_sha256": hashlib.sha256(replacement.encode()).hexdigest()}
+    review(binary, args.port, original, 2, [], transport_origin=origin, rejected_cases=[
+        ("reject_only_transport", replacement, dict(decisions, pairs={"101": ["101"]}),
+         {"matched": 1, "unmatched_old": 1, "unmatched_new": 0, "transport_identity_conflicts": 0}),
+        ("reject_all_candidates", replacement, dict(decisions, pairs={"101": ["101", "102"]}),
+         {"matched": 0, "unmatched_old": 2, "unmatched_new": 1, "unresolved_cuid": 0}),
+        ("unrelated_rejection_keeps_conflict", replacement, dict(decisions, pairs={"101": ["102"]}),
+         {"reason": "conflicting_transport_evidence"}),
+        ("stale_source_hash", replacement, dict(decisions, old_sha256="0" * 64, pairs={"101": ["101"]}),
+         {"reason": "stale_playlist"}),
+        ("duplicate_rejection", replacement, dict(decisions, pairs={"101": ["101", "101"]}),
+         {"reason": "invalid_match_rejections"}),
+    ])
     if args.original and args.replacement:
         original = args.original.read_text(encoding="utf-8")
         replacement = args.replacement.read_text(encoding="utf-8")

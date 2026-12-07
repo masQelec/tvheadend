@@ -1042,9 +1042,21 @@ iptv_transport_key_cmp(const void *va, const void *vb)
   return cmp ? cmp : (a->len > b->len) - (a->len < b->len);
 }
 
+static int
+iptv_cuid_rejected(htsmsg_t *reject, const char *new_cuid, const iptv_mux_t *old)
+{
+  htsmsg_t *list = reject ? htsmsg_get_list(reject, new_cuid) : NULL;
+  htsmsg_field_t *field;
+  if (list && old->mm_iptv_cuid)
+    HTSMSG_FOREACH(field, list)
+      if (!strcmp(htsmsg_field_get_str(field), old->mm_iptv_cuid))
+        return 1;
+  return 0;
+}
+
 static const char *
 iptv_transport_plan(iptv_network_t *in, iptv_cuid_plan_t *plan, size_t n,
-                    const char *origin, htsmsg_t *preview)
+                    const char *origin, htsmsg_t *reject, htsmsg_t *preview)
 {
   iptv_transport_key_t *old = NULL, *incoming = NULL, key, *found;
   mpegts_mux_t *mm;
@@ -1105,7 +1117,9 @@ iptv_transport_plan(iptv_network_t *in, iptv_cuid_plan_t *plan, size_t n,
     key = iptv_transport_key(htsmsg_get_str(plan[i].item, "m3u-url"), origin, origin_len);
     if (!key.path) continue;
     found = bsearch(&key, old, old_keys, sizeof(*old), iptv_transport_key_cmp);
-    if (!found) continue;
+    if (!found || iptv_cuid_rejected(reject,
+                                    htsmsg_get_str(plan[i].item, "CUID"),
+                                    found->mux)) continue;
     pairs++;
     identity_conflict = (plan[i].mux && plan[i].mux != found->mux) ||
                         (found->claimed && found->claimed != i + 1);
@@ -1139,7 +1153,7 @@ iptv_reconcile_cuids(iptv_network_t *in, htsmsg_t *items,
                     const http_arg_list_t *remove_args,
                     const http_arg_list_t *ignore_args, int ignore_path,
                     iptv_cuid_plan_t **out_plan, size_t *out_count, htsmsg_t *preview,
-                    const char *transport_origin)
+                    const char *transport_origin, htsmsg_t *reject)
 {
   htsmsg_field_t *f;
   htsmsg_t *item;
@@ -1211,7 +1225,7 @@ iptv_reconcile_cuids(iptv_network_t *in, htsmsg_t *items,
     LIST_FOREACH(mm, &in->mn_muxes, mm_network_link) {
       im = (iptv_mux_t *)mm;
       oldurl = im->mm_iptv_url_sane ?: (im->mm_iptv_url ?: "");
-      if (strcmp(url, oldurl)) continue;
+      if (strcmp(url, oldurl) || iptv_cuid_rejected(reject, cuid, im)) continue;
       if (plan[i].mux || !im->mm_iptv_cuid) {
         reason = "ambiguous_existing_mux"; goto done;
       }
@@ -1238,23 +1252,27 @@ iptv_reconcile_cuids(iptv_network_t *in, htsmsg_t *items,
     name = htsmsg_get_str(plan[i].item, "m3u-name");
     epgid = htsmsg_get_str(plan[i].item, "tvg-id");
     if (!name || !*name || !epgid || !*epgid) continue;
-    for (j = 0; j < n; j++) {
-      const char *nn = htsmsg_get_str(plan[j].item, "m3u-name");
-      const char *ee = htsmsg_get_str(plan[j].item, "tvg-id");
-      if (nn && ee && !strcmp(nn, name) && !strcmp(ee, epgid))
-        new_matches++;
-    }
-    if (new_matches != 1 && !preview) continue;
+    cuid = htsmsg_get_str(plan[i].item, "CUID");
     LIST_FOREACH(mm, &in->mn_muxes, mm_network_link) {
       im = (iptv_mux_t *)mm;
       if (im->mm_iptv_svcname && im->mm_iptv_epgid &&
           !strcmp(im->mm_iptv_svcname, name) &&
-          !strcmp(im->mm_iptv_epgid, epgid)) {
+          !strcmp(im->mm_iptv_epgid, epgid) &&
+          !iptv_cuid_rejected(reject, cuid, im)) {
         candidate = im;
         old_matches++;
       }
     }
     if (!old_matches) continue;
+    if (old_matches == 1) {
+      for (j = 0; j < n; j++) {
+        const char *nn = htsmsg_get_str(plan[j].item, "m3u-name");
+        const char *ee = htsmsg_get_str(plan[j].item, "tvg-id");
+        if (nn && ee && !strcmp(nn, name) && !strcmp(ee, epgid) &&
+            !iptv_cuid_rejected(reject, htsmsg_get_str(plan[j].item, "CUID"), candidate))
+          new_matches++;
+      }
+    }
     if (old_matches != 1 || new_matches != 1 || !candidate->mm_iptv_cuid) {
       if (preview && !plan[i].mux) ambiguous++;
       continue;
@@ -1270,7 +1288,7 @@ iptv_reconcile_cuids(iptv_network_t *in, htsmsg_t *items,
   }
 
   if (transport_origin) {
-    reason = iptv_transport_plan(in, plan, n, transport_origin, preview);
+    reason = iptv_transport_plan(in, plan, n, transport_origin, reject, preview);
     if (reason) goto done;
   }
 
@@ -1291,7 +1309,7 @@ iptv_reconcile_cuids(iptv_network_t *in, htsmsg_t *items,
           owner = im;
         }
       }
-      if (!owner || plan[i].mux == owner) continue;
+      if (!owner || plan[i].mux == owner || iptv_cuid_rejected(reject, cuid, owner)) continue;
       for (j = 0; j < n && plan[j].mux != owner; j++);
       if (j != n || plan[i].mux) {
         reused++;
@@ -1738,7 +1756,7 @@ iptv_auto_network_process_m3u(iptv_network_t *in, char *data,
   }
   if (items)
     migration = iptv_reconcile_cuids(in, items, remove_args, ignore_args,
-                                    ignore_path, &plan, &nplan, NULL, NULL);
+                                    ignore_path, &plan, &nplan, NULL, NULL, NULL);
   if (items && (migration < 0 || (!migration && g3an_preflight(in, items)))) {
     htsmsg_destroy(m);
     return -1;
@@ -2600,7 +2618,8 @@ iptv_transition_new_mux(iptv_network_t *in, htsmsg_t *rows,
 
 static const char *
 iptv_auto_stage_playlist(iptv_network_t *in, iptv_cuid_plan_t *plan, size_t count,
-                         const char *playlist, htsmsg_t *attested, htsmsg_t *result)
+                         const char *playlist, const char *expected_old,
+                         htsmsg_t *attested, htsmsg_t *result)
 {
 
   char ubuf[UUID_HEX_SIZE];
@@ -2665,6 +2684,11 @@ iptv_auto_stage_playlist(iptv_network_t *in, iptv_cuid_plan_t *plan, size_t coun
     free(prior_hash);
     free(new_hash);
     return "playlist_snapshot_failed";
+  }
+  if (expected_old && strcmp(prior_hash, expected_old)) {
+    free(prior_hash);
+    free(new_hash);
+    return "stale_playlist";
   }
   journal = htsmsg_create_map();
   htsmsg_add_u32(journal, "version", 3);
@@ -2780,7 +2804,7 @@ done:
 
 static char *
 iptv_auto_playlist_revision(iptv_network_t *in, const char *playlist,
-                            const char *origin)
+                            const char *origin, const char *rejections)
 {
   htsmsg_t *snapshot = htsmsg_create_map();
   htsmsg_t *muxes;
@@ -2789,6 +2813,7 @@ iptv_auto_playlist_revision(iptv_network_t *in, const char *playlist,
 
   htsmsg_add_str(snapshot, "playlist", playlist);
   htsmsg_add_str(snapshot, "origin", origin ?: "");
+  if (rejections) htsmsg_add_str(snapshot, "reject_matches", rejections);
   htsmsg_add_msg(snapshot, "network", in->mn_config_save((mpegts_network_t *)in, NULL, 0));
   muxes = htsmsg_add_msg(snapshot, "muxes", htsmsg_create_map());
   LIST_FOREACH(mm, &in->mn_muxes, mm_network_link) {
@@ -2804,10 +2829,46 @@ iptv_auto_playlist_revision(iptv_network_t *in, const char *playlist,
   return revision;
 }
 
+static int
+iptv_auto_valid_rejections(iptv_network_t *in, htsmsg_t *items, htsmsg_t *pairs)
+{
+  htsmsg_field_t *entry, *target, *source;
+  size_t count = 0;
+  if (!pairs) return 0;
+  HTSMSG_FOREACH(entry, pairs) {
+    const char *cuid = htsmsg_field_name(entry);
+    htsmsg_t *list = htsmsg_get_list(pairs, cuid);
+    if (!list || htsmsg_field_find(pairs, cuid) != entry ||
+        TAILQ_EMPTY(&list->hm_fields))
+      return 0;
+    HTSMSG_FOREACH(target, items)
+      if (iptv_cuid_same_text(cuid, htsmsg_get_str(htsmsg_field_get_map(target), "CUID")))
+        break;
+    if (!target) return 0;
+    HTSMSG_FOREACH(source, list) {
+      const char *old = htsmsg_field_get_str(source);
+      mpegts_mux_t *mux;
+      size_t matches = 0;
+      htsmsg_field_t *previous;
+      if (source->hmf_type != HMF_STR || !g3an_valid_cuid(old) || ++count > 2048)
+        return 0;
+      HTSMSG_FOREACH(previous, list) {
+        if (previous == source) break;
+        if (!strcmp(old, htsmsg_field_get_str(previous))) return 0;
+      }
+      LIST_FOREACH(mux, &in->mn_muxes, mm_network_link)
+        if (iptv_cuid_same_text(old, ((iptv_mux_t *)mux)->mm_iptv_cuid))
+          matches++;
+      if (matches != 1) return 0;
+    }
+  }
+  return count != 0;
+}
+
 int
 iptv_auto_preview_playlist(iptv_network_t *in, const char *playlist,
                            const char *transport_origin, const char *expected_revision,
-                           const char *identity_changes, htsmsg_t *result)
+                           const char *identity_changes, const char *rejections, htsmsg_t *result)
 {
   http_arg_list_t remove_args, ignore_args;
   htsmsg_t *parsed, *items;
@@ -2835,31 +2896,58 @@ iptv_auto_preview_playlist(iptv_network_t *in, const char *playlist,
   } else {
     iptv_cuid_plan_t *plan = NULL;
     size_t plan_count = 0;
-    char *revision = iptv_auto_playlist_revision(in, playlist, transport_origin);
-    const char *reason = NULL;
+    htsmsg_t *approved = NULL, *pairs = NULL;
+    const char *expected_old = NULL, *reason = NULL;
+    char *revision = NULL;
 
-    if (!revision) {
+    if (rejections) {
+      if (strnlen(rejections, 300001) <= 300000)
+        approved = htsmsg_json_deserialize(rejections);
+      if (approved) {
+        expected_old = htsmsg_get_str(approved, "old_sha256");
+        const char *expected_new = htsmsg_get_str(approved, "new_sha256");
+        pairs = htsmsg_get_map(approved, "pairs");
+        int dir = iptv_transition_playlist_directory(in->in_url);
+        char *old = dir >= 0 ? iptv_transition_playlist_hash(dir) : NULL;
+        char *next = sha256sum(playlist, 1);
+        if (dir >= 0) close(dir);
+        if (!iptv_cuid_same_text(old, expected_old) ||
+            !iptv_cuid_same_text(next, expected_new))
+          reason = "stale_playlist";
+        else if (!iptv_auto_valid_rejections(in, items, pairs))
+          reason = "invalid_match_rejections";
+        free(old);
+        free(next);
+      } else {
+        reason = "invalid_match_rejections";
+      }
+    }
+    if (!reason)
+      revision = iptv_auto_playlist_revision(in, playlist, transport_origin, rejections);
+
+    if (!reason && !revision)
       reason = "allocation_failure";
-    } else if (expected_revision && strcmp(expected_revision, revision)) {
+    if (!reason && expected_revision && strcmp(expected_revision, revision))
       reason = "stale_plan";
-    } else {
+    if (!reason) {
       htsmsg_add_str(result, "revision", revision);
       if (iptv_reconcile_cuids(in, items, &remove_args, &ignore_args,
                               in->in_ignore_path, expected_revision ? &plan : NULL,
-                              &plan_count, result, transport_origin) > 0 &&
+                              &plan_count, result, transport_origin, pairs) > 0 &&
           expected_revision) {
         htsmsg_t *attested = NULL;
         if (identity_changes && (strnlen(identity_changes, 300001) > 300000 ||
             !(attested = htsmsg_json_deserialize(identity_changes)))) {
           reason = "invalid_identity_attestation";
         } else {
-          reason = iptv_auto_stage_playlist(in, plan, plan_count, playlist, attested, result);
+          reason = iptv_auto_stage_playlist(in, plan, plan_count, playlist, expected_old, attested, result);
         }
         if (attested) htsmsg_destroy(attested);
       }
     }
     if (reason) htsmsg_add_str(result, "reason", reason);
     if (plan) iptv_cuid_plan_free(plan, plan_count);
+    if (approved) htsmsg_destroy(approved);
     free(revision);
   }
   http_arg_flush(&remove_args);
