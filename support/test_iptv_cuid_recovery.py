@@ -22,7 +22,7 @@ from urllib.request import urlopen
 from test_iptv_cuid_preview import NETWORK, playlist
 
 
-def htsp_channels(playback=None, *, by_uuid=False):
+def htsp_channels(playback=None, *, by_uuid=False, metadata=False):
     def encode(fields):
         output = b""
         for name, value in fields.items():
@@ -32,8 +32,8 @@ def htsp_channels(playback=None, *, by_uuid=False):
             output += struct.pack(">BBI", kind, len(name), len(data)) + name + data
         return struct.pack(">I", len(output)) + output
 
-    def decode(message):
-        values = {}
+    def decode(message, is_list=False):
+        values = [] if is_list else {}
         offset = 0
         while offset < len(message):
             kind, name_len, size = struct.unpack_from(">BBI", message, offset)
@@ -43,12 +43,21 @@ def htsp_channels(playback=None, *, by_uuid=False):
             value = message[offset:offset + size]
             offset += size
             if kind == 2:
-                values[name] = int.from_bytes(value, "little")
+                value = int.from_bytes(value, "little")
             elif kind == 3:
-                values[name] = value.decode()
+                value = value.decode()
+            elif kind in (1, 5):
+                value = decode(value, is_list=kind == 5)
+            else:
+                continue
+            if is_list:
+                values.append(value)
+            else:
+                values[name] = value
         return values
 
     channels = {}
+    groups = {}
     with socket.create_connection(("127.0.0.1", 29982), timeout=5) as conn, conn.makefile("rb") as stream:
         conn.sendall(encode({"method": "hello", "clientname": "CUID fixture", "htspversion": 42, "seq": 1}))
         size, = struct.unpack(">I", stream.read(4))
@@ -72,9 +81,14 @@ def htsp_channels(playback=None, *, by_uuid=False):
                             break
                     else:
                         raise AssertionError("no synthetic HTSP media")
-                return channels
+                return (channels, groups) if metadata else channels
             if event.get("method") == "channelAdd":
-                channels[event["channelIdStr" if by_uuid else "channelName"]] = event["channelId"]
+                key = event["channelIdStr" if by_uuid else "channelName"]
+                if by_uuid:
+                    assert key not in channels
+                channels[key] = event if metadata else event["channelId"]
+            if metadata and event.get("method") in ("tagAdd", "tagUpdate"):
+                groups.setdefault(event["tagId"], {}).update(event)
 
 
 @contextmanager
