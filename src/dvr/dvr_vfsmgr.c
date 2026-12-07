@@ -43,6 +43,38 @@ static int64_t dvr_bused;
 static tvh_mutex_t dvr_disk_space_mutex;
 static mtimer_t dvr_disk_space_timer;
 static tasklet_t dvr_disk_space_tasklet;
+static uint64_t dvr_mountinfo_fingerprint;
+static int dvr_mountinfo_fingerprint_valid;
+
+static int
+dvr_mountinfo_changed(void)
+{
+  FILE *fp;
+  unsigned char buf[4096];
+  size_t n, i;
+  uint64_t hash = UINT64_C(14695981039346656037);
+
+  fp = fopen("/proc/self/mountinfo", "r");
+  if (!fp)
+    return 0;
+  while ((n = fread(buf, 1, sizeof(buf), fp)) != 0)
+    for (i = 0; i < n; i++) {
+      hash ^= buf[i];
+      hash *= UINT64_C(1099511628211);
+    }
+  if (ferror(fp)) {
+    fclose(fp);
+    return 0;
+  }
+  fclose(fp);
+
+  if (dvr_mountinfo_fingerprint_valid &&
+      hash == dvr_mountinfo_fingerprint)
+    return 0;
+  dvr_mountinfo_fingerprint = hash;
+  dvr_mountinfo_fingerprint_valid = 1;
+  return 1;
+}
 
 /*
  *
@@ -664,12 +696,93 @@ dvr_get_disk_space_update(int locked)
 }
 
 static void
+dvr_vfs_recover_usb_entries(void)
+{
+  dvr_entry_t *de;
+  htsmsg_field_t *field;
+  htsmsg_t *m;
+  const char *filename, *token;
+  struct stat st;
+  tvh_fsid_t fsid, oldfsid;
+  dvr_vfs_t *oldvfs, *newvfs;
+  int64_t oldsize, stored_fsid;
+  const char *oldfsid0;
+  int oldfsid_valid;
+  int changed, recovered = 0;
+
+  lock_assert(&global_lock);
+  LIST_FOREACH(de, &dvrentries, de_global_link) {
+    if (de->de_sched_state != DVR_COMPLETED || !de->de_files)
+      continue;
+    changed = 0;
+    HTSMSG_FOREACH(field, de->de_files) {
+      m = htsmsg_field_get_map(field);
+      if (!m)
+        continue;
+      filename = htsmsg_get_str(m, "filename");
+      token = htsmsg_get_str(m, "g3bd_usb_volume_id");
+      if (!filename || !token || strncmp(filename, "/var/media/", 11))
+        continue;
+      if (dvr_vfs_recording_stat(filename, m, &st, &fsid))
+        continue;
+
+      oldfsid_valid = 0;
+      if (!htsmsg_get_s64(m, "fsid", &stored_fsid)) {
+        oldfsid.fsid = stored_fsid;
+        oldfsid.id[0] = '\0';
+        oldfsid_valid = 1;
+      } else if ((oldfsid0 = htsmsg_get_str(m, "fsid0")) != NULL) {
+        oldfsid.fsid = 0;
+        strlcpy(oldfsid.id, oldfsid0, sizeof(oldfsid.id));
+        oldfsid_valid = 1;
+      }
+      if (oldfsid_valid &&
+          tvh_vfs_fsid_match(&oldfsid, &fsid) &&
+          htsmsg_get_s64_or_default(m, "size", -1) == st.st_size)
+        continue;
+
+      oldvfs = dvr_vfs_find1(NULL, m);
+      oldsize = htsmsg_get_s64_or_default(m, "size", 0);
+      if (oldvfs)
+        oldvfs->used_size = oldsize <= oldvfs->used_size ?
+                            oldvfs->used_size - oldsize : 0;
+      newvfs = dvr_vfs_find(NULL, &fsid);
+      if (fsid.fsid) {
+        htsmsg_delete_field(m, "fsid0");
+        htsmsg_set_s64(m, "fsid", fsid.fsid);
+      } else {
+        htsmsg_delete_field(m, "fsid");
+        htsmsg_set_str(m, "fsid0", fsid.id);
+      }
+      htsmsg_set_s64(m, "size", st.st_size);
+      if (newvfs)
+        newvfs->used_size += st.st_size;
+      changed = 1;
+    }
+    if (changed) {
+      idnode_changed(&de->de_id);
+      if (de->de_in_unsubscribe)
+        htsp_dvr_entry_update(de);
+      recovered++;
+    }
+  }
+  if (recovered)
+    tvhinfo(LS_DVR, "Restored metadata for %d DVR entries after a USB mount change",
+            recovered);
+}
+
+static void
 dvr_get_disk_space_tcb(void *opaque, int dearmed)
 {
   if (!dearmed) {
     htsmsg_t *m = htsmsg_create_map();
 
     dvr_get_disk_space_update(0);
+    if (dvr_mountinfo_changed()) {
+      tvh_mutex_lock(&global_lock);
+      dvr_vfs_recover_usb_entries();
+      tvh_mutex_unlock(&global_lock);
+    }
     tvh_mutex_lock(&dvr_disk_space_mutex);
     htsmsg_add_s64(m, "freediskspace", dvr_bfree);
     htsmsg_add_s64(m, "useddiskspace", dvr_bused);
