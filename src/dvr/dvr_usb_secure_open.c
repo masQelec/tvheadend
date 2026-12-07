@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 
 /* G3BD-P134: verify every traversed descriptor remains on the pinned mount. */
@@ -124,6 +125,83 @@ finish:
   free(copy);
   errno = err;
   return result;
+}
+
+int
+dvr_usb_secure_ensure_directory_at(int rootfd, const char *relative,
+                                   mode_t dir_mode)
+{
+  char *copy, *part, *save = NULL;
+  int dirfd, childfd, rc = -1, saved_errno;
+  unsigned long mount_id;
+  struct statvfs sv;
+  size_t len;
+  const char *component, *end;
+
+  if (rootfd < 0 || !relative || relative[0] == '/') {
+    errno = EINVAL;
+    return -1;
+  }
+  len = strlen(relative);
+  if (len >= PATH_MAX || (len && relative[len - 1] == '/') ||
+      strstr(relative, "//")) {
+    errno = EINVAL;
+    return -1;
+  }
+  for (component = relative; *component; component = end + 1) {
+    end = strchr(component, '/');
+    if (!end) end = component + strlen(component);
+    if ((end - component == 1 && component[0] == '.') ||
+        (end - component == 2 && component[0] == '.' &&
+         component[1] == '.')) {
+      errno = EINVAL;
+      return -1;
+    }
+    if (!*end) break;
+  }
+  if (dvr_usb_fd_mount_id(rootfd, &mount_id))
+    return -1;
+  copy = strdup(relative);
+  if (!copy) return -1;
+  dirfd = openat(rootfd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+  if (dirfd < 0) goto done;
+  if (!dvr_usb_fd_same_mount(dirfd, mount_id)) {
+    errno = EXDEV;
+    goto close_dir;
+  }
+  for (part = strtok_r(copy, "/", &save); part;
+       part = strtok_r(NULL, "/", &save)) {
+    if (mkdirat(dirfd, part, dir_mode) && errno != EEXIST)
+      goto close_dir;
+    childfd = openat(dirfd, part, O_RDONLY | O_DIRECTORY |
+                     O_CLOEXEC | O_NOFOLLOW);
+    if (childfd < 0) goto close_dir;
+    if (!dvr_usb_fd_same_mount(childfd, mount_id)) {
+      close(childfd);
+      errno = EXDEV;
+      goto close_dir;
+    }
+    close(dirfd);
+    dirfd = childfd;
+  }
+  if (fstatvfs(dirfd, &sv))
+    goto close_dir;
+  if (sv.f_flag & ST_RDONLY) {
+    errno = EROFS;
+    goto close_dir;
+  }
+  if (faccessat(dirfd, ".", W_OK | X_OK, AT_EACCESS))
+    goto close_dir;
+  rc = 0;
+close_dir:
+  saved_errno = errno;
+  close(dirfd);
+  errno = saved_errno;
+done:
+  saved_errno = errno;
+  free(copy);
+  errno = saved_errno;
+  return rc;
 }
 
 

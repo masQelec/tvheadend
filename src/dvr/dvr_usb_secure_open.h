@@ -7,6 +7,10 @@
 int dvr_usb_secure_open_at(int rootfd, const char *relative,
                            mode_t dir_mode, mode_t file_mode);
 
+/* Create or verify a recording directory below a pinned USB mount. */
+int dvr_usb_secure_ensure_directory_at(int rootfd, const char *relative,
+                                       mode_t dir_mode);
+
 
 /* Caller must verify USB origin before invoking this function. */
 int dvr_usb_secure_open_root(const char *mountpoint);

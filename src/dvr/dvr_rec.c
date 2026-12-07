@@ -55,6 +55,54 @@ static const int prio2weight[6] = {
   [DVR_PRIO_NOTSET]      = 300, /* DVR_PRIO_NORMAL */
 };
 
+static int
+dvr_rec_prepare_usb_storage(const char *storage, mode_t mode)
+{
+  static const char prefix[] = "/var/media/";
+  const char *name = storage + sizeof(prefix) - 1;
+  const char *slash = strchr(name, '/');
+  char mountpoint[PATH_MAX], token[33];
+  unsigned long mount_id, current_id;
+  size_t len = slash ? (size_t)(slash - storage) : strlen(storage);
+  int rootfd, rc = -1, saved_errno;
+
+  if (!name[0] || name == slash || len >= sizeof(mountpoint)) {
+    errno = EINVAL;
+    return -1;
+  }
+  memcpy(mountpoint, storage, len);
+  mountpoint[len] = '\0';
+  if (dvr_usb_storage_check_mount_identity(mountpoint, &mount_id) != 1) {
+    errno = ENODEV;
+    return -1;
+  }
+  rootfd = dvr_usb_secure_open_root(mountpoint);
+  if (rootfd < 0) return -1;
+  if (!dvr_usb_secure_root_matches_id(rootfd, mount_id) ||
+      !dvr_usb_secure_root_is_current(rootfd, mountpoint)) {
+    errno = ESTALE;
+    goto done;
+  }
+  if (dvr_usb_secure_volume_token(rootfd, token))
+    goto done;
+  if (dvr_usb_secure_ensure_directory_at(rootfd,
+          slash ? slash + 1 : "", mode))
+    goto done;
+  if (dvr_usb_storage_check_mount_identity(mountpoint, &current_id) != 1 ||
+      current_id != mount_id ||
+      !dvr_usb_secure_root_matches_id(rootfd, mount_id) ||
+      !dvr_usb_secure_root_is_current(rootfd, mountpoint)) {
+    errno = ESTALE;
+    goto done;
+  }
+  rc = 0;
+done:
+  saved_errno = errno;
+  close(rootfd);
+  errno = saved_errno;
+  return rc;
+}
+
 /// Spawn a fetch of artwork for the entry.
 void
 dvr_spawn_fetch_artwork(dvr_entry_t *de)
@@ -139,6 +187,14 @@ dvr_rec_subscribe(dvr_entry_t *de)
     }
   }
 
+  if (strncmp(de->de_config->dvr_storage, "/var/media/", 11) == 0 &&
+      dvr_rec_prepare_usb_storage(de->de_config->dvr_storage,
+              de->de_config->dvr_muxcnf.m_directory_permissions)) {
+    tvherror(LS_DVR, "USB recording directory '%s' unavailable: %s",
+             de->de_config->dvr_storage, strerror(errno));
+    ret = -EIO;
+    goto _return;
+  }
   stat_ret = stat(de->de_config->dvr_storage, &st);
 
   //If the stat() failed, show the error message.
@@ -1574,6 +1630,10 @@ dvr_rec_start(dvr_entry_t *de, const streaming_start_t *ss)
                                     usb_volume_token);
   if (i < 0) {
     dvr_rec_fatal_error(de, "Unable to open experimental USB recording");
+    return -1;
+  }
+  if (i == 0 && strncmp(cfg->dvr_storage, "/var/media/", 11) == 0) {
+    dvr_rec_fatal_error(de, "Configured USB volume is unavailable");
     return -1;
   }
   if (i == 0) {
