@@ -239,7 +239,8 @@ int iptv_url_set ( char **url, char **sane_url, const char *str, int allow_file,
 void iptv_mux_load_all ( void );
 
 void iptv_auto_network_trigger( iptv_network_t *in );
-int iptv_auto_preview_playlist(iptv_network_t *in, const char *playlist, htsmsg_t *result);
+int iptv_auto_preview_playlist(iptv_network_t *in, const char *playlist,
+                               const char *transport_origin, htsmsg_t *result);
 void iptv_auto_network_init( iptv_network_t *in );
 void iptv_auto_network_done( iptv_network_t *in );
 

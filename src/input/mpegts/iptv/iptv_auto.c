@@ -1001,11 +1001,142 @@ iptv_cuid_same_text(const char *a, const char *b)
   return a && *a && b && !strcmp(a, b);
 }
 
+typedef struct {
+  const char *path;
+  size_t len;
+  iptv_mux_t *mux;
+  size_t claimed;
+} iptv_transport_key_t;
+
+/* The caller explicitly vouches for TS/HLS equivalence at one origin.
+ * Compare the full path, including any account scope, up to the suffix. */
+static iptv_transport_key_t
+iptv_transport_key(const char *url, const char *origin, size_t origin_len)
+{
+  iptv_transport_key_t key = {0};
+  const char *leaf, *suffix, *digit;
+
+  if (!url || strncmp(url, origin, origin_len) || url[origin_len] != '/')
+    return key;
+  key.path = url + origin_len;
+  leaf = strrchr(key.path, '/') + 1;
+  suffix = strchr(leaf, '.');
+  if (strpbrk(key.path, "?#") || !suffix || suffix == leaf ||
+      (strcmp(suffix, ".ts") && strcmp(suffix, ".m3u8")))
+    return (iptv_transport_key_t){0};
+  for (digit = leaf; digit < suffix; digit++)
+    if (*digit < '0' || *digit > '9')
+      return (iptv_transport_key_t){0};
+  key.len = suffix - key.path;
+  return key;
+}
+
+static int
+iptv_transport_key_cmp(const void *va, const void *vb)
+{
+  const iptv_transport_key_t *a = va, *b = vb;
+  int cmp = memcmp(a->path, b->path, MIN(a->len, b->len));
+  return cmp ? cmp : (a->len > b->len) - (a->len < b->len);
+}
+
+static const char *
+iptv_transport_plan(iptv_network_t *in, iptv_cuid_plan_t *plan, size_t n,
+                    const char *origin, htsmsg_t *preview)
+{
+  iptv_transport_key_t *old = NULL, *incoming = NULL, key, *found;
+  mpegts_mux_t *mm;
+  url_t scope;
+  size_t i, old_count = 0, old_keys = 0, new_keys = 0, pairs = 0, added = 0;
+  size_t conflicts = 0, epg_conflicts = 0, origin_len = strlen(origin);
+  const char *reason = "invalid_transport_origin";
+  const char *authority;
+
+  authority = !strncmp(origin, "https://", 8) ? origin + 8 :
+              !strncmp(origin, "http://", 7) ? origin + 7 : NULL;
+  if (!authority || !*authority || origin_len > 512 || strpbrk(authority, "/?#@"))
+    return reason;
+  urlinit(&scope);
+  if (urlparse(origin, &scope) || !scope.host || !*scope.host) {
+    urlreset(&scope);
+    return reason;
+  }
+  urlreset(&scope);
+
+  LIST_FOREACH(mm, &in->mn_muxes, mm_network_link) old_count++;
+  old = calloc(old_count ?: 1, sizeof(*old));
+  incoming = calloc(n, sizeof(*incoming));
+  reason = "allocation_failure";
+  if (!old || !incoming) goto done;
+
+  LIST_FOREACH(mm, &in->mn_muxes, mm_network_link) {
+    iptv_mux_t *im = (iptv_mux_t *)mm;
+    key = iptv_transport_key(im->mm_iptv_url_sane ?: im->mm_iptv_url, origin, origin_len);
+    if (!key.path) continue;
+    key.mux = im;
+    old[old_keys++] = key;
+  }
+  for (i = 0; i < n; i++) {
+    key = iptv_transport_key(htsmsg_get_str(plan[i].item, "m3u-url"), origin, origin_len);
+    if (key.path)
+      incoming[new_keys++] = key;
+  }
+  qsort(old, old_keys, sizeof(*old), iptv_transport_key_cmp);
+  qsort(incoming, new_keys, sizeof(*incoming), iptv_transport_key_cmp);
+  reason = "duplicate_transport_key";
+  for (i = 1; i < old_keys; i++)
+    if (!iptv_transport_key_cmp(&old[i-1], &old[i])) goto done;
+  for (i = 1; i < new_keys; i++)
+    if (!iptv_transport_key_cmp(&incoming[i-1], &incoming[i])) goto done;
+
+  for (i = 0; i < n; i++) {
+    iptv_mux_t *im = plan[i].mux;
+    if (!im) continue;
+    key = iptv_transport_key(im->mm_iptv_url_sane ?: im->mm_iptv_url, origin, origin_len);
+    if (!key.path) continue;
+    found = bsearch(&key, old, old_keys, sizeof(*old), iptv_transport_key_cmp);
+    if (found) found->claimed = i + 1;
+  }
+  for (i = 0; i < n; i++) {
+    const char *epg;
+    int identity_conflict, epg_conflict;
+    key = iptv_transport_key(htsmsg_get_str(plan[i].item, "m3u-url"), origin, origin_len);
+    if (!key.path) continue;
+    found = bsearch(&key, old, old_keys, sizeof(*old), iptv_transport_key_cmp);
+    if (!found) continue;
+    pairs++;
+    identity_conflict = (plan[i].mux && plan[i].mux != found->mux) ||
+                        (found->claimed && found->claimed != i + 1);
+    epg = htsmsg_get_str(plan[i].item, "tvg-id");
+    epg_conflict = epg && *epg && found->mux->mm_iptv_epgid &&
+                   *found->mux->mm_iptv_epgid && strcmp(epg, found->mux->mm_iptv_epgid);
+    conflicts += identity_conflict;
+    epg_conflicts += epg_conflict;
+    if (identity_conflict || epg_conflict) continue;
+    if (!plan[i].mux && g3an_valid_cuid(found->mux->mm_iptv_cuid)) {
+      plan[i].mux = found->mux;
+      added++;
+    }
+  }
+  htsmsg_add_u32(preview, "transport_pairs", pairs);
+  htsmsg_add_u32(preview, "transport_only_matches", added);
+  htsmsg_add_u32(preview, "transport_identity_conflicts", conflicts);
+  htsmsg_add_u32(preview, "transport_epg_conflicts", epg_conflicts);
+  htsmsg_add_u32(preview, "transport_unmatched_old", old_keys - pairs);
+  htsmsg_add_u32(preview, "transport_unmatched_new", new_keys - pairs);
+  reason = conflicts || epg_conflicts ? "conflicting_transport_evidence" : NULL;
+
+done:
+  free(old);
+  free(incoming);
+  return reason;
+}
+
 static int
 iptv_reconcile_cuids(iptv_network_t *in, htsmsg_t *items,
                     const http_arg_list_t *remove_args,
                     const http_arg_list_t *ignore_args, int ignore_path,
-                    iptv_cuid_plan_t **out_plan, size_t *out_count, htsmsg_t *preview)
+                    iptv_cuid_plan_t **out_plan, size_t *out_count, htsmsg_t *preview,
+                    const char *transport_origin)
 {
   htsmsg_field_t *f;
   htsmsg_t *item;
@@ -1133,6 +1264,11 @@ iptv_reconcile_cuids(iptv_network_t *in, htsmsg_t *items,
     }
     if (j == n)
       plan[i].mux = candidate;
+  }
+
+  if (transport_origin) {
+    reason = iptv_transport_plan(in, plan, n, transport_origin, preview);
+    if (reason) goto done;
   }
 
   /* Resolve stable CUIDs only after the stronger, global matches have
@@ -1594,7 +1730,7 @@ iptv_auto_network_process_m3u(iptv_network_t *in, char *data,
   }
   if (items)
     migration = iptv_reconcile_cuids(in, items, remove_args, ignore_args,
-                                    ignore_path, &plan, &nplan, NULL);
+                                    ignore_path, &plan, &nplan, NULL, NULL);
   if (items && (migration < 0 || (!migration && g3an_preflight(in, items)))) {
     htsmsg_destroy(m);
     return -1;
@@ -1669,7 +1805,8 @@ iptv_auto_url_args(iptv_network_t *in, http_arg_list_t *remove_args,
 }
 
 int
-iptv_auto_preview_playlist(iptv_network_t *in, const char *playlist, htsmsg_t *result)
+iptv_auto_preview_playlist(iptv_network_t *in, const char *playlist,
+                           const char *transport_origin, htsmsg_t *result)
 {
   http_arg_list_t remove_args, ignore_args;
   htsmsg_t *parsed, *items;
@@ -1696,7 +1833,7 @@ iptv_auto_preview_playlist(iptv_network_t *in, const char *playlist, htsmsg_t *r
     htsmsg_add_str(result, "reason", "invalid_playlist");
   } else {
     iptv_reconcile_cuids(in, items, &remove_args, &ignore_args,
-                        in->in_ignore_path, NULL, NULL, result);
+                        in->in_ignore_path, NULL, NULL, result, transport_origin);
   }
   http_arg_flush(&remove_args);
   http_arg_flush(&ignore_args);

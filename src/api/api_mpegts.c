@@ -276,6 +276,7 @@ api_mpegts_network_preview_playlist
 {
   const char *uuid = htsmsg_get_str(args, "uuid");
   const char *playlist = htsmsg_get_str(args, "playlist");
+  const char *transport_origin = htsmsg_get_str(args, "transport_origin");
   mpegts_network_t *mn;
   int err = EINVAL;
 
@@ -287,7 +288,7 @@ api_mpegts_network_preview_playlist
     err = ENOENT;
   } else if (idnode_is_instance(&mn->mn_id, &iptv_auto_network_class)) {
     htsmsg_t *result = htsmsg_create_map();
-    err = iptv_auto_preview_playlist((iptv_network_t *)mn, playlist, result);
+    err = iptv_auto_preview_playlist((iptv_network_t *)mn, playlist, transport_origin, result);
     if (err)
       htsmsg_destroy(result);
     else

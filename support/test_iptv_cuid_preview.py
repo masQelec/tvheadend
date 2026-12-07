@@ -7,7 +7,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import time
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 from urllib.request import urlopen
 
 
@@ -24,7 +24,7 @@ def playlist(entries):
     return "\n".join(lines) + "\n"
 
 
-def review(binary, port, before, expected_count, cases, *, check_timer=False):
+def review(binary, port, before, expected_count, cases, *, check_timer=False, transport_origin=None):
     with tempfile.TemporaryDirectory() as work:
         root = Path(work)
         source = root / "playlist.m3u"
@@ -73,9 +73,10 @@ def review(binary, port, before, expected_count, cases, *, check_timer=False):
                 raise RuntimeError("Tvheadend did not import the baseline")
 
             for label, candidate, checks in cases:
-                outcome = api("mpegts/network/preview_playlist", {
-                    "uuid": NETWORK, "playlist": candidate,
-                })
+                request = {"uuid": NETWORK, "playlist": candidate}
+                if transport_origin is not None:
+                    request["transport_origin"] = transport_origin
+                outcome = api("mpegts/network/preview_playlist", request)
                 for key, value in checks.items():
                     assert outcome.get(key) == value, (label, key, outcome)
                 assert snapshot() == initial, (label, "preview changed persisted identities")
@@ -155,11 +156,50 @@ def main():
            [(label, playlist(items), checks) for label, items, checks in cases] +
            [("incomplete", playlist(before) + "#EXTINF:-1 CUID=999,Truncated\n",
              {"reason": "invalid_playlist"})], check_timer=True)
+    origin = "http://127.0.0.1:29999"
+    before = [(101, "Alpha", "EPG1", "account/1.ts"),
+              (102, "Beta", "EPG2", "account/2.ts")]
+    technical = [
+        ("transport_permutation", [(102, "Alpha changed", "", "account/1.m3u8"),
+                                   (101, "Beta changed", "", "account/2.m3u8")],
+         {"matched": 2, "transport_pairs": 2, "transport_only_matches": 2, "changed_cuid": 2}),
+        ("other_account", [(211, "Alpha changed", "", "other/1.m3u8")],
+         {"transport_pairs": 0, "matched": 0}),
+        ("ambiguous_transport_destination", [(211, "Alpha", "", "account/1.ts"),
+                                              (212, "Other", "", "account/1.m3u8")],
+         {"reason": "duplicate_transport_key"}),
+        ("epg_transport_conflict", [(211, "Alpha", "EPG3", "account/1.m3u8")],
+         {"reason": "conflicting_transport_evidence", "transport_epg_conflicts": 1}),
+        ("metadata_transport_conflict", [(211, "Beta", "EPG2", "account/1.m3u8")],
+         {"reason": "conflicting_transport_evidence", "transport_identity_conflicts": 1}),
+        ("query_outside_contract", [(211, "Alpha changed", "", "account/1.m3u8?ticket=1")],
+         {"transport_pairs": 0, "matched": 0}),
+    ]
+    review(binary, args.port, playlist(before), 2,
+           [(label, playlist(items), checks) for label, items, checks in technical] +
+           [("different_origin", playlist([(211, "Alpha changed", "", "account/1.m3u8")])
+             .replace("127.0.0.1:", "127.0.0.2:"), {"transport_pairs": 0, "matched": 0})],
+           transport_origin=origin)
+    duplicated = before + [(103, "Other", "", "account/1.m3u8")]
+    review(binary, args.port, playlist(duplicated), 3,
+           [("ambiguous_transport_source", playlist(before), {"reason": "duplicate_transport_key"})],
+           transport_origin=origin)
     if args.original and args.replacement:
         original = args.original.read_text(encoding="utf-8")
         replacement = args.replacement.read_text(encoding="utf-8")
         review(binary, args.port, original, 714, [("traditional_to_hls", replacement, {})])
         review(binary, args.port, replacement, 716, [("hls_to_traditional", original, {})])
+        first_url = next(urlsplit(line) for line in original.splitlines() if line.startswith(("http://", "https://")))
+        scope = first_url.scheme + "://" + first_url.netloc
+        for label, source, count, candidate in (
+            ("traditional_to_hls_transport", original, 714, replacement),
+            ("hls_to_traditional_transport", replacement, 716, original),
+        ):
+            review(binary, args.port, source, count, [(label, candidate, {
+                "reason": "conflicting_transport_evidence", "transport_pairs": 690,
+                "transport_identity_conflicts": 2, "transport_epg_conflicts": 2,
+            })], transport_origin=scope)
+
 
 
 if __name__ == "__main__":
