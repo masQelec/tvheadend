@@ -208,6 +208,8 @@ iptv_input_is_enabled
   mpegts_mux_instance_t *mmi;
   iptv_is_free_t conf = { .active = 0, .weight = 0, .warm = 0 };
 
+  if (((iptv_network_t *)mm->mm_network)->in_transition_pending)
+    return MI_IS_ENABLED_NEVER;
   r = mpegts_input_is_enabled(mi, mm, flags, weight);
   if (r != MI_IS_ENABLED_OK) {
     tvhtrace(LS_IPTV_SUB, "enabled[%p]: generic %d", mm, r);
@@ -1158,6 +1160,12 @@ iptv_network_create0
   in->mn_autodiscovery  = 0;
   if (!conf) {
     in->mn_skipinitscan = 1;
+  }
+
+  if (idc == &iptv_auto_network_class && iptv_auto_recover_playlist(in)) {
+    in->mn_enabled = 0;
+    in->in_transition_pending = 1;
+    return in;
   }
 
   /* Load muxes */

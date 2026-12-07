@@ -26,6 +26,7 @@
 #include "download.h"
 #include "epggrab.h"
 #include "misc/m3u.h"
+#include "htsmsg_json.h"
 
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -1345,6 +1346,11 @@ iptv_reconcile_cuids(iptv_network_t *in, htsmsg_t *items,
     htsmsg_add_u32(preview, "unmatched_old", old_count - matched);
     htsmsg_add_u32(preview, "active_removals", active_removals);
     htsmsg_add_u32(preview, "pending_dvr_removals", pending_removals);
+    if (out_plan) {
+      *out_plan = plan;
+      *out_count = n;
+      plan = NULL;
+    }
     rc = 1;
     goto done;
   }
@@ -1804,9 +1810,207 @@ iptv_auto_url_args(iptv_network_t *in, http_arg_list_t *remove_args,
   }
 }
 
+#define IPTV_NETWORK_SETTINGS "input/iptv/networks/%s"
+#define IPTV_TRANSITION_NAME ".playlist-transition"
+#define IPTV_TRANSITION_MARKER IPTV_NETWORK_SETTINGS "/" IPTV_TRANSITION_NAME
+#define IPTV_MUX_SETTINGS IPTV_NETWORK_SETTINGS "/muxes"
+
+static int
+iptv_transition_uuid(const char *uuid)
+{
+  return uuid && strlen(uuid) == 32 &&
+         strspn(uuid, "0123456789abcdef") == 32;
+}
+
+static int
+iptv_transition_settings(htsmsg_t *record, htsmsg_t *row)
+{
+  htsmsg_t *conf = record ? htsmsg_get_map(record, "config") : NULL;
+  const char *old_cuid = htsmsg_get_str(row, "old_cuid");
+  const char *old_url = htsmsg_get_str(row, "old_url");
+  const char *old_cmp = htsmsg_get_str(row, "old_cmp");
+  const char *new_cuid = htsmsg_get_str(row, "cuid");
+  const char *new_url = htsmsg_get_str(row, "url");
+  const char *cuid, *url, *cmp;
+
+  if (!conf || !old_url || !old_cmp || !new_url ||
+      !g3an_valid_cuid(old_cuid) || !g3an_valid_cuid(new_cuid))
+    return -1;
+  cuid = htsmsg_get_str(conf, "iptv_cuid");
+  url = htsmsg_get_str(conf, "iptv_url");
+  cmp = htsmsg_get_str(conf, "iptv_url_cmpid") ?: "";
+  if (!cuid || !url)
+    return -1;
+  if (!strcmp(cuid, new_cuid) && !strcmp(url, new_url) && !strcmp(cmp, new_url))
+    return 0;
+  if (strcmp(cuid, old_cuid) || strcmp(url, old_url) || strcmp(cmp, old_cmp))
+    return -1;
+  return htsmsg_set_str2(conf, "iptv_cuid", new_cuid) ||
+         htsmsg_set_str2(conf, "iptv_url", new_url) ||
+         htsmsg_set_str2(conf, "iptv_url_cmpid", new_url) ? -1 : 0;
+}
+
+/* Replay the durable decision before creating any of the affected idnodes. */
+int
+iptv_auto_recover_playlist(iptv_network_t *in)
+{
+  char ubuf[UUID_HEX_SIZE], directory[PATH_MAX];
+  const char *uuid = idnode_uuid_as_str(&in->mn_id, ubuf);
+  htsmsg_t *journal, *rows, *muxes, *records;
+  htsmsg_field_t *field;
+  int fd, rc = -1;
+  size_t count = 0, expected = 0;
+
+  if (!hts_settings_exists(IPTV_TRANSITION_MARKER, uuid))
+    return 0;
+  in->mn_enabled = 0;
+  journal = hts_settings_load(IPTV_TRANSITION_MARKER, uuid);
+  rows = journal ? htsmsg_get_map(journal, "muxes") : NULL;
+  muxes = hts_settings_load_r(1, IPTV_MUX_SETTINGS, uuid);
+  records = htsmsg_create_map();
+  if (!rows || !muxes || htsmsg_get_u32_or_default(journal, "version", 0) != 1)
+    goto done;
+  /* A crash can leave settings' temporary file next to a committed mux. */
+  HTSMSG_FOREACH(field, muxes)
+    if (iptv_transition_uuid(htsmsg_field_name(field))) expected++;
+  HTSMSG_FOREACH(field, rows) {
+    const char *id = htsmsg_field_name(field);
+    htsmsg_t *row = htsmsg_field_get_map(field);
+    htsmsg_t *record;
+    if (!row || !iptv_transition_uuid(id) || htsmsg_get_map(records, id))
+      goto done;
+    record = htsmsg_get_map(muxes, id);
+    if (!record || iptv_transition_settings(record, row))
+      goto done;
+    htsmsg_add_msg(records, id, htsmsg_copy(record));
+    count++;
+  }
+  if (!count || count != expected)
+    goto done;
+  HTSMSG_FOREACH(field, records)
+    if (hts_settings_save_durable(htsmsg_field_get_map(field), IPTV_MUX_SETTINGS "/%s",
+                                  uuid, htsmsg_field_name(field)))
+      goto done;
+  if (snprintf(directory, sizeof(directory), "%s/" IPTV_NETWORK_SETTINGS,
+               hts_settings_get_root(), uuid) >= sizeof(directory))
+    goto done;
+  fd = tvh_open(directory, O_RDONLY | O_DIRECTORY | O_NOFOLLOW, 0);
+  if (fd < 0) goto done;
+  if (!unlinkat(fd, IPTV_TRANSITION_NAME, 0) && !fsync(fd))
+    rc = 0;
+  close(fd);
+
+done:
+  if (journal) htsmsg_destroy(journal);
+  if (muxes) htsmsg_destroy(muxes);
+  htsmsg_destroy(records);
+  if (rc)
+    tvherror(LS_IPTV, "IPTV transition recovery blocked for network %s", uuid);
+  else
+    tvhinfo(LS_IPTV, "IPTV transition recovered for network %s", uuid);
+  return rc;
+}
+
+static const char *
+iptv_auto_stage_playlist(iptv_network_t *in, iptv_cuid_plan_t *plan, size_t count,
+                         htsmsg_t *result)
+{
+  char ubuf[UUID_HEX_SIZE];
+  const char *uuid = idnode_uuid_as_str(&in->mn_id, ubuf);
+  const char *reason = "invalid_mux_settings";
+  htsmsg_t *journal, *rows;
+  size_t i;
+  int changes = 0;
+
+  if (in->mn_enabled || in->in_transition_pending)
+    return "network_must_be_disabled";
+  if (htsmsg_get_u32_or_default(result, "unmatched_old", 1) ||
+      htsmsg_get_u32_or_default(result, "unmatched_new", 1))
+    return "complete_identity_mapping_required";
+  journal = htsmsg_create_map();
+  htsmsg_add_u32(journal, "version", 1);
+  rows = htsmsg_add_msg(journal, "muxes", htsmsg_create_map());
+  for (i = 0; i < count; i++) {
+    iptv_mux_t *im = plan[i].mux;
+    char mbuf[UUID_HEX_SIZE];
+    const char *id, *cuid;
+    htsmsg_t *row, *record;
+    if (!im || !im->mm_iptv_url || !im->mm_iptv_cuid)
+      goto done;
+    if (im->mm_active || iptv_auto_mux_has_pending_dvr((mpegts_mux_t *)im)) {
+      reason = "network_has_active_or_pending_dvr";
+      goto done;
+    }
+    id = idnode_uuid_as_str(&im->mm_id, mbuf);
+    cuid = htsmsg_get_str(plan[i].item, "CUID");
+    row = htsmsg_add_msg(rows, id, htsmsg_create_map());
+    htsmsg_add_str(row, "old_cuid", im->mm_iptv_cuid);
+    htsmsg_add_str(row, "old_url", im->mm_iptv_url);
+    htsmsg_add_str(row, "old_cmp", im->mm_iptv_url_cmpid ?: "");
+    htsmsg_add_str(row, "cuid", cuid);
+    htsmsg_add_str(row, "url", plan[i].url);
+    record = hts_settings_load(IPTV_MUX_SETTINGS "/%s", uuid, id);
+    if (!record)
+      goto done;
+    if (iptv_transition_settings(record, row)) {
+      htsmsg_destroy(record);
+      goto done;
+    }
+    htsmsg_destroy(record);
+    changes |= strcmp(cuid, im->mm_iptv_cuid) != 0 ||
+               strcmp(plan[i].url, im->mm_iptv_url_cmpid ?: "") != 0;
+  }
+  if (!changes) {
+    htsmsg_add_str(result, "status", "unchanged");
+  } else {
+    reason = "journal_write_failed";
+    if (hts_settings_exists(IPTV_TRANSITION_MARKER, uuid))
+      goto done;
+    if (hts_settings_save_durable(journal, IPTV_TRANSITION_MARKER, uuid)) {
+      if (hts_settings_exists(IPTV_TRANSITION_MARKER, uuid))
+        in->in_transition_pending = 1;
+      goto done;
+    }
+    in->in_transition_pending = 1;
+    htsmsg_add_str(result, "status", "restart_required");
+  }
+  reason = NULL;
+
+done:
+  htsmsg_destroy(journal);
+  return reason;
+}
+
+static char *
+iptv_auto_playlist_revision(iptv_network_t *in, const char *playlist,
+                            const char *origin)
+{
+  htsmsg_t *snapshot = htsmsg_create_map();
+  htsmsg_t *muxes;
+  mpegts_mux_t *mm;
+  char *serialized, *revision = NULL;
+
+  htsmsg_add_str(snapshot, "playlist", playlist);
+  htsmsg_add_str(snapshot, "origin", origin ?: "");
+  htsmsg_add_msg(snapshot, "network", in->mn_config_save((mpegts_network_t *)in, NULL, 0));
+  muxes = htsmsg_add_msg(snapshot, "muxes", htsmsg_create_map());
+  LIST_FOREACH(mm, &in->mn_muxes, mm_network_link) {
+    char ubuf[UUID_HEX_SIZE];
+    htsmsg_t *properties = htsmsg_create_map();
+    idnode_save(&mm->mm_id, properties);
+    htsmsg_add_msg(muxes, idnode_uuid_as_str(&mm->mm_id, ubuf), properties);
+  }
+  serialized = htsmsg_json_serialize_to_str(snapshot, 0);
+  if (serialized) revision = sha256sum(serialized, 1);
+  free(serialized);
+  htsmsg_destroy(snapshot);
+  return revision;
+}
+
 int
 iptv_auto_preview_playlist(iptv_network_t *in, const char *playlist,
-                           const char *transport_origin, htsmsg_t *result)
+                           const char *transport_origin, const char *expected_revision,
+                           htsmsg_t *result)
 {
   http_arg_list_t remove_args, ignore_args;
   htsmsg_t *parsed, *items;
@@ -1832,8 +2036,26 @@ iptv_auto_preview_playlist(iptv_network_t *in, const char *playlist,
                                    in->in_ignore_path)) {
     htsmsg_add_str(result, "reason", "invalid_playlist");
   } else {
-    iptv_reconcile_cuids(in, items, &remove_args, &ignore_args,
-                        in->in_ignore_path, NULL, NULL, result, transport_origin);
+    iptv_cuid_plan_t *plan = NULL;
+    size_t plan_count = 0;
+    char *revision = iptv_auto_playlist_revision(in, playlist, transport_origin);
+    const char *reason = NULL;
+
+    if (!revision) {
+      reason = "allocation_failure";
+    } else if (expected_revision && strcmp(expected_revision, revision)) {
+      reason = "stale_plan";
+    } else {
+      htsmsg_add_str(result, "revision", revision);
+      if (iptv_reconcile_cuids(in, items, &remove_args, &ignore_args,
+                              in->in_ignore_path, expected_revision ? &plan : NULL,
+                              &plan_count, result, transport_origin) > 0 &&
+          expected_revision)
+        reason = iptv_auto_stage_playlist(in, plan, plan_count, result);
+    }
+    if (reason) htsmsg_add_str(result, "reason", reason);
+    if (plan) iptv_cuid_plan_free(plan, plan_count);
+    free(revision);
   }
   http_arg_flush(&remove_args);
   http_arg_flush(&ignore_args);
@@ -1853,7 +2075,7 @@ iptv_auto_network_process(void *aux, const char *last_url,
 
   /* note that we know that data are terminated with '\0' */
 
-  if (data == NULL || len == 0)
+  if (in->in_transition_pending || data == NULL || len == 0)
     return -1;
 
   iptv_auto_url_args(in, &remove_args, &ignore_args);
@@ -1921,7 +2143,7 @@ iptv_auto_network_trigger0(void *aux)
   auto_private_t *ap = aux;
   iptv_network_t *in = ap->in_network;
 
-  if (in->mn_enabled)
+  if (in->mn_enabled && !in->in_transition_pending)
     download_start(&ap->in_download, in->in_url, ap);
   mtimer_arm_rel(&ap->in_auto_timer, iptv_auto_network_trigger0, ap,
                  sec2mono(MAX(1, in->in_refetch_period) * 60));

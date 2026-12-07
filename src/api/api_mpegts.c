@@ -277,18 +277,21 @@ api_mpegts_network_preview_playlist
   const char *uuid = htsmsg_get_str(args, "uuid");
   const char *playlist = htsmsg_get_str(args, "playlist");
   const char *transport_origin = htsmsg_get_str(args, "transport_origin");
+  const char *revision = opaque ? htsmsg_get_str(args, "revision") : NULL;
   mpegts_network_t *mn;
   int err = EINVAL;
 
-  if (!uuid || !playlist)
+  if (!uuid || !playlist || (opaque && !revision))
     return EINVAL;
   tvh_mutex_lock(&global_lock);
+  if (opaque)
+    idnode_save_flush_locked();
   mn = mpegts_network_find(uuid);
   if (!mn) {
     err = ENOENT;
   } else if (idnode_is_instance(&mn->mn_id, &iptv_auto_network_class)) {
     htsmsg_t *result = htsmsg_create_map();
-    err = iptv_auto_preview_playlist((iptv_network_t *)mn, playlist, transport_origin, result);
+    err = iptv_auto_preview_playlist((iptv_network_t *)mn, playlist, transport_origin, revision, result);
     if (err)
       htsmsg_destroy(result);
     else
@@ -498,6 +501,7 @@ api_mpegts_init ( void )
     { "mpegts/network/refetch",    ACCESS_ADMIN, api_mpegts_network_refetch, NULL },
 #if ENABLE_IPTV
     { "mpegts/network/preview_playlist", ACCESS_ADMIN, api_mpegts_network_preview_playlist, NULL },
+    { "mpegts/network/stage_playlist", ACCESS_ADMIN, api_mpegts_network_preview_playlist, (void *)1 },
 #endif
     { "mpegts/mux/grid",           ACCESS_ADMIN, api_idnode_grid,  api_mpegts_mux_grid },
     { "mpegts/mux/class",          ACCESS_ADMIN, api_idnode_class, (void*)&mpegts_mux_class },

@@ -2112,15 +2112,22 @@ idnode_init(void)
  * relationships serialized by pending idnodes (e.g. channel services).
  * The existing save worker remains the sole asynchronous writer. */
 void
-idnode_save_flush(void)
+idnode_save_flush_locked(void)
 {
-  tvh_mutex_lock(&global_lock);
+  lock_assert(&global_lock);
   if (atomic_get(&save_running)) {
     save_flush_requested = 1;
     tvh_cond_signal(&save_cond, 0);
     while (save_flush_requested)
       tvh_cond_wait(&save_flush_cond, &global_lock);
   }
+}
+
+void
+idnode_save_flush(void)
+{
+  tvh_mutex_lock(&global_lock);
+  idnode_save_flush_locked();
   tvh_mutex_unlock(&global_lock);
 }
 
