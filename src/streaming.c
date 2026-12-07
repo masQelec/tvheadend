@@ -78,6 +78,7 @@ streaming_queue_deliver(void *opauqe, streaming_message_t *sm)
 
   /* queue size protection */
   if (sq->sq_maxsize && sq->sq_maxsize < sq->sq_size) {
+    sq->sq_overflow = 1;
     streaming_msg_free(sm);
   } else {
     TAILQ_INSERT_TAIL(&sq->sq_queue, sm, sm_link);
@@ -134,6 +135,7 @@ streaming_queue_init(streaming_queue_t *sq, int reject_filter, size_t maxsize)
 
   sq->sq_maxsize = maxsize;
   sq->sq_size = 0;
+  sq->sq_overflow = 0;
 }
 
 /**

@@ -431,6 +431,11 @@ http_stream_run(http_connection_t *hc, profile_chain_t *prch,
 
   while(!hc->hc_shutdown && run && tvheadend_is_running()) {
     tvh_mutex_lock(&sq->sq_mutex);
+    if (sq->sq_overflow) {
+      tvh_mutex_unlock(&sq->sq_mutex);
+      tvhwarn(LS_WEBUI, "Stop streaming, HTTP output queue overflow");
+      break;
+    }
     sm = TAILQ_FIRST(&sq->sq_queue);
     if(sm == NULL) {
       mono = mclk() + sec2mono(1);

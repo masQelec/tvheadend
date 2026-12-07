@@ -360,6 +360,7 @@ struct streaming_queue {
 
   size_t      sq_maxsize;  /* Max queue size (bytes) */
   size_t      sq_size;     /* Actual queue size (bytes) - only data */
+  int         sq_overflow;
 
   struct streaming_message_queue sq_queue;
 
