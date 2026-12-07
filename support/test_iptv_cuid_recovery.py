@@ -22,7 +22,7 @@ from urllib.request import urlopen
 from test_iptv_cuid_preview import NETWORK, playlist
 
 
-def htsp_channels(playback=None):
+def htsp_channels(playback=None, *, by_uuid=False):
     def encode(fields):
         output = b""
         for name, value in fields.items():
@@ -74,7 +74,7 @@ def htsp_channels(playback=None):
                         raise AssertionError("no synthetic HTSP media")
                 return channels
             if event.get("method") == "channelAdd":
-                channels[event["channelName"]] = event["channelId"]
+                channels[event["channelIdStr" if by_uuid else "channelName"]] = event["channelId"]
 
 
 @contextmanager

@@ -18,6 +18,17 @@ int rename(const char *old, const char *path)
     errno = EIO;
     return -1;
   }
+  if (mode && strstr(path, "/bouquet/")) {
+    if (!strcmp(mode, "bouquet_eio")) {
+      errno = EIO;
+      return -1;
+    }
+    if (!strcmp(mode, "bouquet_kill")) {
+      int rc = next(old, path);
+      if (!rc) kill(getpid(), SIGKILL);
+      return rc;
+    }
+  }
   if (mode && !strcmp(mode, "tag_eio") && strstr(path, "/channel/tag/")) {
     errno = EIO;
     return -1;
