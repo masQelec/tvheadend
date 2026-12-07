@@ -1683,41 +1683,6 @@ g3bd_htsp_usb_entry(dvr_entry_t *de)
   return path && !strncmp(path, "/var/media/", 11);
 }
 
-/* Open the exact volume-verified recording and retain its descriptor.
- * Do not validate a path and then reopen it by name. */
-static int
-htsp_open_recording_usb_file(const char *path, const char *expected)
-{
-  const char *slash;
-  char root[4096];
-  unsigned long mount_id = 0;
-  size_t n;
-  int rootfd, filefd = -1;
-
-  if (!path || strncmp(path, "/var/media/", 11) ||
-      !expected || strlen(expected) != 32)
-    return -1;
-  slash = strchr(path + 11, '/');
-  if (!slash || !slash[1]) return -1;
-  n = (size_t)(slash - path);
-  if (n >= sizeof(root)) return -1;
-  memcpy(root, path, n);
-  root[n] = '\0';
-  if (dvr_usb_storage_check_mount_identity(root, &mount_id) != 1)
-    return -1;
-  rootfd = dvr_usb_secure_open_root(root);
-  if (rootfd < 0) return -1;
-  if (!dvr_usb_secure_root_matches_id(rootfd, mount_id) ||
-      !dvr_usb_secure_root_is_current(rootfd, root) ||
-      dvr_usb_secure_recording_verify_at(rootfd, slash + 1, expected, &filefd) ||
-      !dvr_usb_secure_root_is_current(rootfd, root)) {
-    if (filefd >= 0) close(filefd);
-    filefd = -1;
-  }
-  close(rootfd);
-  return filefd;
-}
-
 static int
 g3bd_htsp_usb_available(dvr_entry_t *de)
 {
@@ -3197,11 +3162,13 @@ htsp_open_recording_segments(htsp_connection_t *htsp, dvr_entry_t *de)
     if (len < 3 || strcmp(name + len - 3, ".ts")) goto fail;
     if (htsmsg_get_u32_or_default(file, "g3bd_file_open", 0)) goto fail;
     if (token || !strncmp(name, "/var/media/", 11))
-      fd = htsp_open_recording_usb_file(name, token);
+      fd = dvr_open_recording_usb_file(name, token);
     else
       fd = tvh_open(name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK, 0);
     if (fd < 0 || fstat(fd, &st) || !S_ISREG(st.st_mode) ||
-        st.st_size <= 0 || st.st_size % 188) goto fail;
+        st.st_size % 188 ||
+        (!st.st_size && (!i || HTSMSG_NEXT(field) || !dvr_recording_empty_tail_ok(de, file))))
+      goto fail;
     if (!i) {
       path = strdup(name);
       if (!path) goto fail;
@@ -3214,15 +3181,15 @@ htsp_open_recording_segments(htsp_connection_t *htsp, dvr_entry_t *de)
     i++;
     fd = -1;
   }
-  if (dvr_segment_view_init(&view, segments, count)) goto fail;
+  if (dvr_segment_view_init(&view, segments, count - !segments[count-1].size)) goto fail;
   tvh_mutex_unlock(&global_lock);
   /* True uninterrupted rotations preserve the original stream bytes.
    * Older/restarted recordings still need the validated full CC scan. */
   if (continuous) {
-    memset(offsets, 0, count * DVR_TS_PID_COUNT);
+    memset(offsets, 0, view.count * DVR_TS_PID_COUNT);
     rc = 0;
   } else {
-    rc = dvr_ts_index(segments, count, offsets);
+    rc = dvr_ts_index(segments, view.count, offsets);
   }
   tvh_mutex_lock(&global_lock);
   de = dvr_entry_find_by_id(id);
@@ -3238,12 +3205,13 @@ htsp_open_recording_segments(htsp_connection_t *htsp, dvr_entry_t *de)
     const char *token = file ? htsmsg_get_str(file, "g3bd_usb_volume_id") : NULL;
     struct stat pinned, now;
     if (!name || j >= count ||
+        (j >= view.count && !dvr_recording_empty_tail_ok(de, file)) ||
         htsmsg_get_u32_or_default(file, "g3bd_file_open", 0) ||
         (continuous && j && !htsmsg_get_u32_or_default(file, "segment_continuous",
           htsmsg_get_u32_or_default(file, "r21_continuous", 0))))
       goto fail;
     if (token || !strncmp(name, "/var/media/", 11))
-      fd = htsp_open_recording_usb_file(name, token);
+      fd = dvr_open_recording_usb_file(name, token);
     else
       fd = tvh_open(name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK, 0);
     if (fd < 0 || fstat(fd, &now) || fstat(segments[j].fd, &pinned) ||
@@ -3255,6 +3223,8 @@ htsp_open_recording_segments(htsp_connection_t *htsp, dvr_entry_t *de)
     j++;
   }
   if (j != count) goto fail;
+  if (view.count < count)
+    close(segments[--i].fd);
   fd = dup(segments[0].fd);
   if (fd < 0) goto fail;
   rep = htsp_file_open(htsp, path, fd, de);
@@ -3324,7 +3294,7 @@ htsp_method_file_open(htsp_connection_t *htsp, htsmsg_t *in)
     const char *token = file ? htsmsg_get_str(file, "g3bd_usb_volume_id") : NULL;
     int fd = -1;
     if (token || !strncmp(filename, "/var/media/", 11)) {
-      fd = htsp_open_recording_usb_file(filename, token);
+      fd = dvr_open_recording_usb_file(filename, token);
       if (fd < 0)
         return htsp_error(htsp, N_("Recording volume unavailable"));
     }

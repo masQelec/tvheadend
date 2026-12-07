@@ -19,6 +19,7 @@
 
 #include <sys/stat.h>
 #include <fcntl.h>
+#include <inttypes.h>
 
 #include "tvheadend.h"
 #include "config.h"
@@ -28,6 +29,7 @@
 #include "webui.h"
 #include "htsmsg_json.h"
 #include "dvr/dvr.h"
+#include "dvr/dvr_segment_view.h"
 #include "filebundle.h"
 #include "streaming.h"
 #include "imagecache.h"
@@ -2369,20 +2371,59 @@ static char *sanitize_filename(char *filename) {
   return filename;
 }
 
+static int
+http_recording_range(const char *range, int64_t size, intmax_t *start, intmax_t *end)
+{
+  char *stop;
+  intmax_t value;
+
+  if (strncmp(range, "bytes=", 6))
+    return -1;
+  range += 6;
+  errno = 0;
+  if (*range == '-') {
+    range++;
+    if (*range < '0' || *range > '9')
+      return -1;
+    value = strtoimax(range, &stop, 10);
+    if (errno || *stop || value <= 0)
+      return -1;
+    *start = size - MIN(value, size);
+    return 0;
+  }
+  if (*range < '0' || *range > '9')
+    return -1;
+  value = strtoimax(range, &stop, 10);
+  if (errno || *stop != '-' || value >= size)
+    return -1;
+  *start = value;
+  range = stop + 1;
+  if (!*range)
+    return 0;
+  if (*range < '0' || *range > '9')
+    return -1;
+  value = strtoimax(range, &stop, 10);
+  if (errno || *stop || value < *start)
+    return -1;
+  *end = MIN(value, size - 1);
+  return 0;
+}
+
 /**
  * Send a file
  */
-int
-http_serve_file(http_connection_t *hc, const char *fname,
+static int
+http_serve_file_view(http_connection_t *hc, const char *fname,
+                dvr_segment_view_t *view,
                 int fconv, const char *content,
                 int (*preop)(http_connection_t *hc, off_t file_start,
-                             size_t content_len, void *opaque),
+                             off_t content_len, void *opaque),
                 int (*postop)(http_connection_t *hc, off_t file_start,
-                              size_t content_len, off_t file_size, void *opaque),
+                              off_t content_len, off_t file_size, void *opaque),
                 void (*stats)(http_connection_t *hc, size_t len, void *opaque),
                 void *opaque)
 {
-  int fd, ret, close_ret;
+  int fd = -1, ret;
   struct stat st;
   const char *range;
   const char *basename;
@@ -2392,6 +2433,7 @@ http_serve_file(http_connection_t *hc, const char *fname,
   off_t content_len, total_len, chunk;
   intmax_t file_start, file_end;
   htsbuf_queue_t q;
+  http_arg_list_t headers;
 #if defined(PLATFORM_LINUX)
   ssize_t r;
 #elif defined(PLATFORM_FREEBSD) || defined(PLATFORM_DARWIN)
@@ -2424,34 +2466,45 @@ http_serve_file(http_connection_t *hc, const char *fname,
     }
   }
 
-  fd = tvh_open(fname, O_RDONLY, 0);
-  if(fd < 0)
-    return HTTP_STATUS_NOT_FOUND;
-
-  if(fstat(fd, &st) < 0) {
-    close(fd);
-    return HTTP_STATUS_NOT_FOUND;
+  if (view) {
+    st.st_size = view->size;
+  } else {
+    fd = tvh_open(fname, O_RDONLY, 0);
+    if (fd < 0)
+      return HTTP_STATUS_NOT_FOUND;
+    if (fstat(fd, &st) < 0) {
+      close(fd);
+      return HTTP_STATUS_NOT_FOUND;
+    }
   }
 
   file_start = 0;
-  file_end = st.st_size-1;
-  
+  file_end = st.st_size - 1;
   range = http_arg_get(&hc->hc_args, "Range");
-  if(range != NULL)
+  if (range && view &&
+      http_recording_range(range, st.st_size, &file_start, &file_end)) {
+    snprintf(range_buf, sizeof(range_buf), "bytes */%jd", (intmax_t)st.st_size);
+    http_send_begin(hc);
+    http_send_header(hc, HTTP_STATUS_RANGE_NOT_SATISFIABLE, NULL, INT64_MIN,
+                     NULL, NULL, 0, range_buf, NULL, NULL);
+    http_send_end(hc);
+    return 0;
+  }
+  if (range && !view)
     sscanf(range, "bytes=%jd-%jd", &file_start, &file_end);
 
   //Sanity checks
   if(file_start < 0 || file_start >= st.st_size) {
-    close(fd);
+    if (fd >= 0) close(fd);
     return HTTP_STATUS_OK;
   }
   if(file_end < 0 || file_end >= st.st_size) {
-    close(fd);
+    if (fd >= 0) close(fd);
     return HTTP_STATUS_OK;
   }
 
   if(file_start > file_end) {
-    close(fd);
+    if (fd >= 0) close(fd);
     return HTTP_STATUS_OK;
   }
 
@@ -2460,8 +2513,10 @@ http_serve_file(http_connection_t *hc, const char *fname,
   sprintf(range_buf, "bytes %jd-%jd/%jd",
           file_start, file_end, (intmax_t)st.st_size);
 
+  if (view)
+    dvr_segment_view_seek(view, file_start, SEEK_SET);
 #if defined(PLATFORM_LINUX)
-  if(file_start > 0) {
+  if(fd >= 0 && file_start > 0) {
     off_t off;
     if ((off = lseek(fd, file_start, SEEK_SET)) != file_start) {
       tvherror(LS_HTTP, "unable to seek (offset %jd, returned %jd): %s",
@@ -2477,38 +2532,55 @@ http_serve_file(http_connection_t *hc, const char *fname,
   if (preop) {
     ret = preop(hc, file_start, content_len, opaque);
     if (ret) {
-      close(fd);
+      if (fd >= 0) close(fd);
       return ret;
     }
   }
 
+  http_arg_init(&headers);
+  if (view && !range)
+    http_arg_set(&headers, "Accept-Ranges", "bytes");
   http_send_begin(hc);
   http_send_header(hc, range ? HTTP_STATUS_PARTIAL_CONTENT : HTTP_STATUS_OK,
-                   content, content_len, NULL, NULL, 10,
-                   range ? range_buf : NULL, disposition, NULL);
+                   content, content_len, NULL, NULL, view ? 0 : 10,
+                   range ? range_buf : NULL, disposition, &headers);
+  http_arg_flush(&headers);
 
   ret = 0;
   if(!hc->hc_no_output) {
     while(content_len > 0) {
-      chunk = MIN(1024 * ((stats ? 1 : 1024) * 1024), content_len);
+      if (view) {
+        char buffer[64 * 1024];
+        r = dvr_segment_view_read(view, buffer, MIN(sizeof(buffer), (uint64_t)content_len));
+        if (r <= 0 || tvh_write(hc->hc_fd, buffer, r)) {
+          ret = -1;
+          break;
+        }
+      } else {
+        chunk = MIN(1024 * ((stats ? 1 : 1024) * 1024), content_len);
 #if defined(PLATFORM_LINUX)
-      r = sendfile(hc->hc_fd, fd, NULL, chunk);
-      if (r < 0) {
-        ret = -1;
-        break;
-      }
+        r = sendfile(hc->hc_fd, fd, NULL, chunk);
+        if (r < 0) {
+          ret = -1;
+          break;
+        }
 #elif defined(PLATFORM_FREEBSD)
-      ret = sendfile(fd, hc->hc_fd, o, chunk, NULL, &r, 0);
-      if (ret < 0)
-        break;
-      o += r;
+        ret = sendfile(fd, hc->hc_fd, o, chunk, NULL, &r, 0);
+        if (ret < 0)
+          break;
+        o += r;
 #elif defined(PLATFORM_DARWIN)
-      r = chunk;
-      ret = sendfile(fd, hc->hc_fd, o, &r, NULL, 0);
-      if (ret < 0)
-        break;
-      o += r;
+        r = chunk;
+        ret = sendfile(fd, hc->hc_fd, o, &r, NULL, 0);
+        if (ret < 0)
+          break;
+        o += r;
 #endif
+        if (r == 0) {
+          ret = -1;
+          break;
+        }
+      }
       content_len -= r;
       if (stats)
         stats(hc, r, opaque);
@@ -2516,9 +2588,8 @@ http_serve_file(http_connection_t *hc, const char *fname,
   }
 
   http_send_end(hc);
-  close_ret = close(fd);
-  if (close_ret != 0)
-    ret = close_ret;
+  if (fd >= 0 && close(fd) != 0)
+    ret = -1;
 
   /* We do postop _after_ the close since close will block until the
    * buffers have been received by the client.
@@ -2529,6 +2600,16 @@ http_serve_file(http_connection_t *hc, const char *fname,
   return ret;
 }
 
+int
+http_serve_file(http_connection_t *hc, const char *fname,
+                int fconv, const char *content,
+                int (*preop)(http_connection_t *, off_t, off_t, void *),
+                int (*postop)(http_connection_t *, off_t, off_t, off_t, void *),
+                void (*stats)(http_connection_t *, size_t, void *), void *opaque)
+{
+  return http_serve_file_view(hc, fname, NULL, fconv, content, preop, postop, stats, opaque);
+}
+
 /**
  * Download a recorded file
  */
@@ -2537,13 +2618,14 @@ typedef struct page_dvrfile_priv {
   char *fname;
   const char *charset;
   const char *content;
+  int active;
   void *tcp_id;
   th_subscription_t *sub;
 } page_dvrfile_priv_t;
 
 static int
 page_dvrfile_preop(http_connection_t *hc, off_t file_start,
-                   size_t content_len, void *opaque)
+                   off_t content_len, void *opaque)
 {
   page_dvrfile_priv_t *priv = opaque;
 
@@ -2569,7 +2651,7 @@ page_dvrfile_preop(http_connection_t *hc, off_t file_start,
 static int
 page_dvrfile_postop(http_connection_t *hc,
                     off_t file_start,
-                    size_t content_len,
+                    off_t content_len,
                     off_t file_size,
                     void *opaque)
 {
@@ -2577,10 +2659,10 @@ page_dvrfile_postop(http_connection_t *hc,
   const page_dvrfile_priv_t *priv = opaque;
   /* We are fully played when we send the last segment */
   const int is_fully_played = file_start + content_len >= file_size;
-  tvhdebug(LS_HTTP, "page_dvrfile_postop: file start=%ld content len=%ld file size=%ld done=%d",
-           (long)file_start, (long)content_len, (long)file_size, is_fully_played);
+  tvhdebug(LS_HTTP, "page_dvrfile_postop: file start=%jd content len=%jd file size=%jd done=%d",
+           (intmax_t)file_start, (intmax_t)content_len, (intmax_t)file_size, is_fully_played);
 
-  if (!is_fully_played)
+  if (!is_fully_played || priv->active)
     return 0;
 
   tvh_mutex_lock(&global_lock);
@@ -2611,8 +2693,14 @@ page_dvrfile_stats(http_connection_t *hc, size_t len, void *opaque)
 static int
 page_dvrfile(http_connection_t *hc, const char *remain, void *opaque)
 {
-  int ret;
-  const char *filename;
+  int ret, fd = -1;
+  const char *filename, *token, *charset;
+  htsmsg_field_t *field, *last;
+  htsmsg_t *file;
+  struct stat st;
+  dvr_segment_t segments[128];
+  dvr_segment_view_t view;
+  size_t count = 0, len;
   dvr_entry_t *de;
   page_dvrfile_priv_t priv;
 
@@ -2638,17 +2726,49 @@ page_dvrfile(http_connection_t *hc, const char *remain, void *opaque)
     return http_noaccess_code(hc);
   }
 
+  last = htsmsg_field_last(de->de_files);
+  len = strlen(filename);
+  field = len >= 3 && !strcmp(filename + len - 3, ".ts")
+    ? HTSMSG_FIRST(de->de_files) : last;
+  priv.fname = NULL;
+  for (; field; field = HTSMSG_NEXT(field)) {
+    file = htsmsg_field_get_map(field);
+    filename = file ? htsmsg_get_str(file, "filename") : NULL;
+    if (!filename || count == ARRAY_SIZE(segments))
+      goto unavailable;
+    token = htsmsg_get_str(file, "g3bd_usb_volume_id");
+    fd = token || !strncmp(filename, "/var/media/", 11)
+      ? dvr_open_recording_usb_file(filename, token)
+      : tvh_open(filename, O_RDONLY | O_NOFOLLOW | O_NONBLOCK, 0);
+    if (fd < 0 || fstat(fd, &st) || !S_ISREG(st.st_mode))
+      goto unavailable;
+    if (st.st_size == 0 && field == last && dvr_recording_empty_tail_ok(de, file)) {
+      close(fd);
+      fd = -1;
+      break;
+    }
+    if (!priv.fname)
+      priv.fname = tvh_strdupa(filename);
+    segments[count++] = (dvr_segment_t){ .fd = fd, .size = st.st_size };
+    fd = -1;
+  }
+  if (dvr_segment_view_init(&view, segments, count))
+    goto unavailable;
+
   priv.uuid = remain;
-  priv.fname = tvh_strdupa(filename);
+  priv.active = de->de_sched_state == DVR_RECORDING;
   priv.content = muxer_container_filename2mime(priv.fname, 1);
-  priv.charset = de->de_config ? de->de_config->dvr_charset_id : NULL;
+  charset = de->de_config ? de->de_config->dvr_charset_id : NULL;
+  priv.charset = charset ? tvh_strdupa(charset) : NULL;
   priv.tcp_id = NULL;
   priv.sub = NULL;
 
   tvh_mutex_unlock(&global_lock);
 
-  ret = http_serve_file(hc, priv.fname, 1, priv.content,
+  ret = http_serve_file_view(hc, priv.fname, &view, 1, priv.content,
                         page_dvrfile_preop, page_dvrfile_postop, page_dvrfile_stats, &priv);
+  while (count)
+    close(segments[--count].fd);
 
   tvh_mutex_lock(&global_lock);
   if (priv.sub)
@@ -2656,6 +2776,14 @@ page_dvrfile(http_connection_t *hc, const char *remain, void *opaque)
   http_stream_postop(priv.tcp_id);
   tvh_mutex_unlock(&global_lock);
   return ret;
+
+unavailable:
+  if (fd >= 0)
+    close(fd);
+  while (count)
+    close(segments[--count].fd);
+  tvh_mutex_unlock(&global_lock);
+  return HTTP_STATUS_NOT_FOUND;
 }
 
 /**

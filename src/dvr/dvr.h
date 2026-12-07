@@ -551,6 +551,13 @@ static inline int dvr_entry_is_completed_ok(dvr_entry_t *de)
            de->de_last_error == SM_CODE_FORCE_OK ||
            de->de_last_error == SM_CODE_PREVIOUSLY_RECORDED; }
 
+static inline int
+dvr_recording_empty_tail_ok(const dvr_entry_t *de, htsmsg_t *file)
+{
+  return htsmsg_get_s64_or_default(file, "size", 0) == 0 &&
+    (de->de_sched_state == DVR_RECORDING || de->de_last_error || de->de_input_gaps);
+}
+
 char *dvr_entry_get_retention_string ( dvr_entry_t *de );
 
 char *dvr_entry_get_removal_string ( dvr_entry_t *de );
@@ -653,6 +660,7 @@ FILE *dvr_recording_sidecar_open(dvr_entry_t *de, const char *path, int create);
 
 int64_t dvr_get_filesize(dvr_entry_t *de, int flags);
 
+int dvr_open_recording_usb_file(const char *path, const char *expected);
 int dvr_get_files_details(dvr_entry_t *de, time_t *files_start, time_t *files_stop, int *files_count);
 
 int64_t dvr_entry_claenup(dvr_entry_t *de, int64_t requiredBytes);

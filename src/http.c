@@ -191,6 +191,7 @@ http_rc2str(int code)
   case HTTP_STATUS_PSWITCH:         /* 101 */ return "Switching Protocols";
   case HTTP_STATUS_OK:              /* 200 */ return "OK";
   case HTTP_STATUS_PARTIAL_CONTENT: /* 206 */ return "Partial Content";
+  case HTTP_STATUS_RANGE_NOT_SATISFIABLE: return "Range Not Satisfiable";
   case HTTP_STATUS_FOUND:           /* 302 */ return "Found";
   case HTTP_STATUS_BAD_REQUEST:     /* 400 */ return "Bad Request";
   case HTTP_STATUS_UNAUTHORIZED:    /* 401 */ return "Unauthorized";

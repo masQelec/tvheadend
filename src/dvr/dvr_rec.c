@@ -1816,6 +1816,41 @@ dvr_thread_mpegts_stats(dvr_entry_t *de, void *sm_data)
 /**
  *
  */
+/* Open the exact volume-verified recording and retain its descriptor.
+ * Do not validate a path and then reopen it by name. */
+int
+dvr_open_recording_usb_file(const char *path, const char *expected)
+{
+  const char *slash;
+  char root[4096];
+  unsigned long mount_id = 0;
+  size_t n;
+  int rootfd, filefd = -1;
+
+  if (!path || strncmp(path, "/var/media/", 11) ||
+      !expected || strlen(expected) != 32)
+    return -1;
+  slash = strchr(path + 11, '/');
+  if (!slash || !slash[1]) return -1;
+  n = (size_t)(slash - path);
+  if (n >= sizeof(root)) return -1;
+  memcpy(root, path, n);
+  root[n] = '\0';
+  if (dvr_usb_storage_check_mount_identity(root, &mount_id) != 1)
+    return -1;
+  rootfd = dvr_usb_secure_open_root(root);
+  if (rootfd < 0) return -1;
+  if (!dvr_usb_secure_root_matches_id(rootfd, mount_id) ||
+      !dvr_usb_secure_root_is_current(rootfd, root) ||
+      dvr_usb_secure_recording_verify_at(rootfd, slash + 1, expected, &filefd) ||
+      !dvr_usb_secure_root_is_current(rootfd, root)) {
+    if (filefd >= 0) close(filefd);
+    filefd = -1;
+  }
+  close(rootfd);
+  return filefd;
+}
+
 /* Called from the DVR thread, outside global_lock, only during packet
  * writes. Do not select a different storage device during rotation. */
 static int

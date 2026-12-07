@@ -283,7 +283,7 @@ int
 dvr_entry_verify(dvr_entry_t *de, access_t *a, int readonly)
 {
   if (access_verify2(a, ACCESS_FAILED_RECORDER) &&
-      dvr_entry_is_finished(de, DVR_FINISHED_FAILED))
+      dvr_entry_is_finished(de, DVR_FINISHED_FAILED | DVR_FINISHED_REMOVED_FAILED))
     return -1;
 
   if (readonly && !access_verify2(a, ACCESS_ALL_RECORDER))
