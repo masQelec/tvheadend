@@ -2037,7 +2037,12 @@ channel_tag_init ( void )
   if ((c = hts_settings_load("channel/tag")) != NULL) {
     HTSMSG_FOREACH(f, c) {
       if (!(m = htsmsg_field_get_map(f))) continue;
-      (void)channel_tag_create(htsmsg_field_name(f), m);
+      const char *uuid = htsmsg_field_name(f);
+      if (channel_boot_blocked && htsmsg_field_find(channel_boot_blocked, uuid)) {
+        htsmsg_delete_field(m, "enabled");
+        htsmsg_add_bool(m, "enabled", 0);
+      }
+      (void)channel_tag_create(uuid, m);
     }
     htsmsg_destroy(c);
   }

@@ -281,12 +281,14 @@ api_mpegts_network_preview_playlist
   const char *identity_changes = opaque ? htsmsg_get_str(args, "identity_changes") : NULL;
   mpegts_network_t *mn;
   int err = EINVAL;
+  int64_t started;
 
   if (!uuid || !playlist || (opaque && !revision))
     return EINVAL;
   tvh_mutex_lock(&global_lock);
   if (opaque)
     idnode_save_flush_locked();
+  started = getmonoclock();
   mn = mpegts_network_find(uuid);
   if (!mn) {
     err = ENOENT;
@@ -295,8 +297,10 @@ api_mpegts_network_preview_playlist
     err = iptv_auto_preview_playlist((iptv_network_t *)mn, playlist, transport_origin, revision, identity_changes, result);
     if (err)
       htsmsg_destroy(result);
-    else
+    else {
+      htsmsg_add_s64(result, "lock_us", getmonoclock() - started);
       *resp = result;
+    }
   }
   tvh_mutex_unlock(&global_lock);
   return err;

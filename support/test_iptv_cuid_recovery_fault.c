@@ -18,6 +18,10 @@ int rename(const char *old, const char *path)
     errno = EIO;
     return -1;
   }
+  if (mode && !strcmp(mode, "tag_eio") && strstr(path, "/channel/tag/")) {
+    errno = EIO;
+    return -1;
+  }
   if (mode && !strncmp(mode, "channel_", 8) &&
       strstr(path, "/channel/config/")) {
     if (!strcmp(mode, "channel_eio") || !strcmp(mode, "channel_enospc")) {

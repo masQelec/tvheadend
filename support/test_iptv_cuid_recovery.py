@@ -140,6 +140,9 @@ def run(binary, fault_library, structural, pvr_channels=False, activity_media=No
         if structural:
             original += playlist([(14, "Delta", "EPG4", "account/4.ts")]).split("\n", 1)[1]
             target += playlist([(15, "Epsilon", "EPG5", "account/5.m3u8")]).split("\n", 1)[1]
+        if pvr_channels:
+            target = target.replace('tvg-chno="21"', 'tvg-chno="21" group-title="Shared|Managed"', 1)
+            target = target.replace('tvg-id="EPG5"', 'tvg-id="EPG5" group-title="Managed|Added"', 1)
         source.write_text(original)
         expected_count = 4 if structural else 3
         attested = None
@@ -218,6 +221,11 @@ def run(binary, fault_library, structural, pvr_channels=False, activity_media=No
                     retired_channel = channel["uuid"]
                 else:
                     channels[channel["uuid"]] = {service["uuid"]}
+            manual = None
+            if pvr_channels:
+                manual = api("channeltag/create", {"conf": json.dumps({"name": "Shared", "enabled": True})})["uuid"]
+                for channel in channels:
+                    api("idnode/save", {"node": json.dumps({"uuid": channel, "tags": [manual]})})
             htsp_before = htsp_channels()
             assert len(htsp_before) == (4 if pvr_channels else 3) and "Alpha" in htsp_before, htsp_before
             current = plan()
@@ -240,6 +248,33 @@ def run(binary, fault_library, structural, pvr_channels=False, activity_media=No
                     assert stage(plan()["revision"])["reason"] == "removal_has_references"
                     attested.update(add_channels=["15"], retire_channels=[retired_channel])
             if activity_media:
+                other_playlist = root / "other.m3u"
+                other_playlist.write_text(playlist([(900, "Other network", "", "untouched/1.ts")]))
+                other = api("mpegts/network/create", {"class": "iptv_auto_network", "conf": json.dumps({
+                    "networkname": "Other network", "url": other_playlist.as_uri(),
+                    "enabled": True, "skipinitscan": True, "idlescan": False,
+                    "scan_create": False, "service_sid": 1, "bouquet": False,
+                })})["uuid"]
+                other_mux = next(r["uuid"] for r in wait(child, expected_count + 1)
+                                 if r["network_uuid"] == other)
+                other_service = next(r["uuid"] for r in grid("mpegts/service")
+                                     if r["multiplex_uuid"] == other_mux)
+                other_channel = api("channel/create", {"conf": json.dumps({
+                    "name": "Other network", "services": [other_service],
+                })})["uuid"]
+
+                def verify_other():
+                    response = stage(plan()["revision"])
+                    assert response["reason"] == "restart_has_active_subscriptions", response
+                    assert not journal.exists()
+                    print("other_network_htsp_deferred", flush=True)
+
+                with controlled_provider(activity_media):
+                    htsp_channels(("Other network", verify_other))
+                api("idnode/delete", {"uuid": other_channel})
+                api("idnode/delete", {"uuid": other})
+                wait(child, expected_count)
+
                 recordings = root / "recordings"
                 recordings.mkdir()
                 profile = grid("dvr/config")[0]["uuid"]
@@ -281,9 +316,6 @@ def run(binary, fault_library, structural, pvr_channels=False, activity_media=No
                 recorded = recording_file.read_bytes()
                 assert recorded
                 print("active_services_finished", flush=True)
-            grouped = target.replace('tvg-chno="21"', 'tvg-chno="21" group-title="New managed group"', 1)
-            assert stage(plan(grouped)["revision"], grouped)["reason"] == "transactional_group_change_unsupported"
-            assert not journal.exists()
             start = int(time.time()) + 3600
             timer = api("dvr/entry/create", {"conf": json.dumps({
                 "enabled": True, "channel": next(iter(channels)), "start": start, "stop": start + 300,
@@ -337,7 +369,7 @@ def run(binary, fault_library, structural, pvr_channels=False, activity_media=No
                 modes += ("retire_kill",)
             modes += ("playlist_eio", "playlist_enospc", "playlist_kill")
             if pvr_channels:
-                modes += ("channel_eio", "channel_enospc", "channel_kill", "channel_eio")
+                modes += ("tag_eio", "channel_eio", "channel_enospc", "channel_kill", "channel_eio")
             for mode in modes:
                 child = launch(mode)
                 try:
@@ -349,7 +381,7 @@ def run(binary, fault_library, structural, pvr_channels=False, activity_media=No
                         if mode.startswith("channel_"):
                             assert "Epsilon" not in htsp_channels()
                     assert journal.is_file()
-                    expected = target if mode.startswith("channel_") or mode == "playlist_kill" else original
+                    expected = target if mode.startswith(("tag_", "channel_")) or mode == "playlist_kill" else original
                     assert source.read_text() == expected
                     print(mode, "journal_retained", flush=True)
                 finally:
@@ -391,6 +423,17 @@ def run(binary, fault_library, structural, pvr_channels=False, activity_media=No
                                    if r["multiplex_uuid"] == rows["Epsilon"]["uuid"])
                 new_channel, = [r for r in all_channels.values() if new_service in r["services"]]
                 assert new_channel["enabled"] and new_channel["uuid"] != retired_channel
+                labels = {row["name"]: row["uuid"] for row in grid("channeltag")}
+                assert labels["Shared"] == manual
+                assert len(labels) == 3, labels
+                assert set(new_channel["tags"]) == {labels["Managed"], labels["Added"]}
+                alpha_service = next(r["uuid"] for r in now_services
+                                     if r["multiplex_uuid"] == rows["Alpha renamed"]["uuid"])
+                alpha_channel, = [r for r in all_channels.values() if alpha_service in r["services"]]
+                assert set(alpha_channel["tags"]) == {manual, labels["Managed"]}
+                assert all(set(all_channels[uid]["tags"]) == {manual}
+                           for uid in channels if uid != alpha_channel["uuid"])
+                print("managed_and_manual_groups_recovered", flush=True)
             else:
                 assert {uid: set(row["services"]) for uid, row in all_channels.items()} == channels
             if historical:
@@ -430,6 +473,12 @@ def run(binary, fault_library, structural, pvr_channels=False, activity_media=No
             if structural:
                 assert "Epsilon" not in rows and rows["Delta"]["iptv_cuid"] == "14"
                 assert rows["Delta"]["uuid"] != first["Delta"]["uuid"]
+            if pvr_channels:
+                reverse_channels = {row["uuid"]: row for row in grid("channel")}
+                assert all(set(reverse_channels[uid]["tags"]) == {manual} for uid in channels)
+                assert not reverse_channels[new_channel["uuid"]]["enabled"]
+                assert not reverse_channels[new_channel["uuid"]]["tags"]
+                print("inverse_kept_manual_groups", flush=True)
             actual_htsp = htsp_channels()
             if pvr_channels:
                 assert actual_htsp.pop("Delta") != htsp_before["Delta"]

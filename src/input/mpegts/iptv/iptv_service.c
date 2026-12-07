@@ -106,19 +106,17 @@ iptv_service_channel_epgid ( service_t *s )
   return im->mm_iptv_epgid;
 }
 
-static htsmsg_t *
-iptv_service_channel_tags ( service_t *s )
+htsmsg_t *
+iptv_channel_tags(const char *text)
 {
-  iptv_service_t   *is = (iptv_service_t *)s;
-  iptv_mux_t       *im = (iptv_mux_t *)is->s_dvb_mux;
   char             *copy, *p, *x;
   htsmsg_t         *r = NULL;
 
-  if (!im->mm_iptv_tags)
+  if (!text)
     return NULL;
 
   /* G3AW-R1: tokenize a private copy, never mutate mux metadata. */
-  copy = strdup(im->mm_iptv_tags);
+  copy = strdup(text);
   if (!copy)
     return NULL;
 
@@ -140,6 +138,14 @@ iptv_service_channel_tags ( service_t *s )
 
   free(copy);
   return r;
+}
+
+
+static htsmsg_t *
+iptv_service_channel_tags(service_t *s)
+{
+  iptv_service_t *is = (iptv_service_t *)s;
+  return iptv_channel_tags(((iptv_mux_t *)is->s_dvb_mux)->mm_iptv_tags);
 }
 
 /*
