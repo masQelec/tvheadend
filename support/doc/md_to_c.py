@@ -409,11 +409,15 @@ def optimize(text):
 #
 #
 
+def c_identifier(name):
+  return name.replace('/', '_').replace('-', '_')
+
+
 def dopages(pages):
   print("\n\nconst struct tvh_doc_page tvh_doc_markdown_pages[] = {")
   for page in pages.split(' '):
     if not page: continue
-    print("  { \"%s\", tvh_doc_root_%s }," % (page, page.replace('/', '_')))
+    print("  { \"%s\", tvh_doc_root_%s }," % (page, c_identifier(page)))
   print("  { NULL, NULL },")
   print("};")
 
@@ -469,7 +473,7 @@ if BATCH:
   for l in list.split(' '):
     input = inpath % l
     print("Markdown: %s" % input)
-    n = (name % l).replace('/', '_')
+    n = c_identifier(name % l)
     text = run(input, n, HUMAN)
     fp.write(text)
   fp.close()
@@ -480,6 +484,6 @@ else:
   name = argv_get('name')
   if not name:
     fatal('Specify class name.')
-  name = name.replace('/', '_')
+  name = c_identifier(name)
   text = run(input, name, HUMAN)
   print(text)
