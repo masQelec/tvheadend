@@ -22,6 +22,9 @@
 #include "htsmsg.h"
 #include "api.h"
 #include "input.h"
+#if ENABLE_IPTV
+#include "input/mpegts/iptv/iptv_private.h"
+#endif
 #if ENABLE_MPEGTS_DVB
 #include "input/mpegts/scanfile.h"
 #endif
@@ -266,6 +269,35 @@ exit:
   return err;
 }
 
+#if ENABLE_IPTV
+static int
+api_mpegts_network_preview_playlist
+  ( access_t *perm, void *opaque, const char *op, htsmsg_t *args, htsmsg_t **resp )
+{
+  const char *uuid = htsmsg_get_str(args, "uuid");
+  const char *playlist = htsmsg_get_str(args, "playlist");
+  mpegts_network_t *mn;
+  int err = EINVAL;
+
+  if (!uuid || !playlist)
+    return EINVAL;
+  tvh_mutex_lock(&global_lock);
+  mn = mpegts_network_find(uuid);
+  if (!mn) {
+    err = ENOENT;
+  } else if (idnode_is_instance(&mn->mn_id, &iptv_auto_network_class)) {
+    htsmsg_t *result = htsmsg_create_map();
+    err = iptv_auto_preview_playlist((iptv_network_t *)mn, playlist, result);
+    if (err)
+      htsmsg_destroy(result);
+    else
+      *resp = result;
+  }
+  tvh_mutex_unlock(&global_lock);
+  return err;
+}
+#endif
+
 /*
  * Muxes
  */
@@ -463,6 +495,9 @@ api_mpegts_init ( void )
     { "mpegts/network/mux_create", ACCESS_ADMIN, api_mpegts_network_muxcreate, NULL },
     { "mpegts/network/scan",       ACCESS_ADMIN, api_mpegts_network_scan, NULL },
     { "mpegts/network/refetch",    ACCESS_ADMIN, api_mpegts_network_refetch, NULL },
+#if ENABLE_IPTV
+    { "mpegts/network/preview_playlist", ACCESS_ADMIN, api_mpegts_network_preview_playlist, NULL },
+#endif
     { "mpegts/mux/grid",           ACCESS_ADMIN, api_idnode_grid,  api_mpegts_mux_grid },
     { "mpegts/mux/class",          ACCESS_ADMIN, api_idnode_class, (void*)&mpegts_mux_class },
     { "mpegts/service/grid",       ACCESS_ADMIN, api_idnode_grid,  api_mpegts_service_grid },

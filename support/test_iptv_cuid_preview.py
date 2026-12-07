@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""Exercise the native CUID plan against a Tvheadend binary in a network namespace."""
+
+import argparse
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import time
+from urllib.parse import urlencode
+from urllib.request import urlopen
+
+
+NETWORK = "ab" * 16
+
+
+def playlist(entries):
+    lines = ["#EXTM3U"]
+    for cuid, name, epg, url in entries:
+        lines.extend((
+            f'#EXTINF:-1 CUID="{cuid}" tvg-id="{epg}",{name}',
+            f"http://127.0.0.1:29999/{url}",
+        ))
+    return "\n".join(lines) + "\n"
+
+
+def review(binary, port, before, expected_count, cases):
+    with tempfile.TemporaryDirectory() as work:
+        root = Path(work)
+        source = root / "playlist.m3u"
+        source.write_text(before, encoding="utf-8")
+        config = root / "config"
+        network = config / "input/iptv/networks" / NETWORK / "config"
+        network.parent.mkdir(parents=True)
+        network.write_text(json.dumps({
+            "class": "iptv_auto_network", "networkname": "CUID preview",
+            "url": source.as_uri(), "enabled": True, "skipinitscan": True,
+            "idlescan": False, "scan_create": False, "service_sid": 1,
+            "bouquet": False, "refetch_period": 1440, "remove_args": "ticket",
+        }), encoding="utf-8")
+
+        def api(path, args):
+            data = urlencode(args).encode()
+            with urlopen(f"http://127.0.0.1:{port}/api/{path}", data, timeout=8) as response:
+                return json.load(response)
+
+        def snapshot():
+            result = {}
+            for resource in ("mpegts/mux", "mpegts/service", "channel"):
+                entries = api(resource + "/grid", {"limit": 2048})["entries"]
+                result[resource] = sorted(
+                    (row["uuid"], row.get("iptv_cuid"), row.get("iptv_url")) for row in entries
+                )
+            return result
+
+        process = subprocess.Popen([
+            str(binary), "-c", str(config), "-C", "--noacl", "--nosatipcli",
+            "--http_port", str(port), "--htsp_port", str(port + 1), "--bindaddr",
+            "127.0.0.1",
+        ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            for _ in range(150):
+                if process.poll() is not None:
+                    raise RuntimeError("Tvheadend exited before preview")
+                try:
+                    initial = snapshot()
+                    if len(initial["mpegts/mux"]) == expected_count:
+                        break
+                except OSError:
+                    pass
+                time.sleep(0.1)
+            else:
+                raise RuntimeError("Tvheadend did not import the baseline")
+
+            for label, candidate, checks in cases:
+                outcome = api("mpegts/network/preview_playlist", {
+                    "uuid": NETWORK, "playlist": candidate,
+                })
+                for key, value in checks.items():
+                    assert outcome.get(key) == value, (label, key, outcome)
+                assert snapshot() == initial, (label, "preview changed persisted identities")
+                print(label, outcome)
+        finally:
+            process.terminate()
+            process.wait(timeout=15)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("--port", type=int, default=29981)
+    parser.add_argument("--original", type=Path)
+    parser.add_argument("--replacement", type=Path)
+    args = parser.parse_args()
+    binary = args.binary.resolve()
+    before = [(101, "Alpha", "EPG1", "a.ts"), (102, "Beta", "EPG2", "b.ts"),
+              (103, "Gamma", "EPG3", "c.ts")]
+    cases = [
+        ("stable", before, {"matched": 3, "changed_cuid": 0}),
+        ("reordered", before[::-1], {"matched": 3, "changed_cuid": 0}),
+        ("changed_url", [(101, "Alpha", "EPG1", "a.m3u8"), *before[1:]], {"matched": 3}),
+        ("changed_cuid", [(111, "Alpha", "EPG1", "a.ts"), *before[1:]], {"changed_cuid": 1}),
+        ("all_urls_and_cuids", [(111, "Alpha", "EPG1", "a.m3u8"),
+                                (112, "Beta", "EPG2", "b.m3u8"),
+                                (113, "Gamma", "EPG3", "c.m3u8")],
+         {"matched": 3, "changed_cuid": 3}),
+        ("cycle", [(102, "Alpha", "EPG1", "a.m3u8"), (103, "Beta", "EPG2", "b.m3u8"),
+                   (101, "Gamma", "EPG3", "c.m3u8")],
+         {"matched": 3, "changed_cuid": 3, "reused_cuid": 3}),
+        ("swap", [(102, "Alpha", "EPG1", "a.m3u8"), (101, "Beta", "EPG2", "b.m3u8"),
+                  before[2]], {"matched": 3, "changed_cuid": 2, "reused_cuid": 2}),
+        ("stable_and_regenerated", [(101, "Alpha", "EPG1", "a.m3u8"),
+                                     (112, "Beta", "EPG2", "b.m3u8"),
+                                     (103, "Gamma", "EPG3", "c.m3u8")],
+         {"matched": 3, "changed_cuid": 1}),
+        ("rename", [(101, "New Alpha", "EPG1", "new.m3u8"), *before[1:]],
+         {"matched": 3, "unresolved_cuid": 0}),
+        ("conflict", [(101, "Beta", "EPG2", "a.ts"), (112, "Alpha", "EPG1", "new.m3u8"),
+                      before[2]], {"reason": "conflicting_identity_evidence"}),
+        ("ambiguous", [(111, "Alpha", "EPG1", "new.m3u8"), (112, "Alpha", "EPG1", "new2.m3u8"),
+                       *before[1:]], {"matched": 2, "ambiguous": 2}),
+        ("missing_epg", [(101, "Alpha", "", "a.m3u8"), *before[1:]],
+         {"matched": 2, "unresolved_cuid": 1}),
+        ("reused_by_addition", [(111, "Alpha", "EPG1", "a.m3u8"),
+                                (101, "New Channel", "EPG4", "new.m3u8"), before[2]],
+         {"matched": 2, "reused_cuid": 1, "unmatched_new": 1, "unmatched_old": 1}),
+        ("duplicate_cuid", [before[0], (101, "Beta", "EPG2", "b.ts")],
+         {"reason": "invalid_playlist"}),
+        ("duplicate_url", [before[0], (102, "Beta", "EPG2", "a.ts?ticket=1")],
+         {"reason": "invalid_playlist"}),
+    ]
+    review(binary, args.port, playlist(before), 3,
+           [(label, playlist(items), checks) for label, items, checks in cases] +
+           [("incomplete", playlist(before) + "#EXTINF:-1 CUID=999,Truncated\n",
+             {"reason": "invalid_playlist"})])
+    if args.original and args.replacement:
+        original = args.original.read_text(encoding="utf-8")
+        replacement = args.replacement.read_text(encoding="utf-8")
+        review(binary, args.port, original, 714, [("traditional_to_hls", replacement, {})])
+        review(binary, args.port, replacement, 716, [("hls_to_traditional", original, {})])
+
+
+if __name__ == "__main__":
+    main()
