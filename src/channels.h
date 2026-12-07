@@ -121,6 +121,7 @@ extern const idclass_t channel_class;
 extern const idclass_t channel_tag_class;
 extern const char *channel_blank_name;
 
+void channel_block_at_startup(const char *uuid);
 void channel_init(void);
 void channel_done(void);
 

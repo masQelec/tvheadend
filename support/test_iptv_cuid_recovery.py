@@ -2,6 +2,7 @@
 """Stage a synthetic IPTV identity transition and inspect the restarted server."""
 
 import argparse
+from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
@@ -9,16 +10,19 @@ from pathlib import Path
 import signal
 import socket
 import struct
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import subprocess
 import tempfile
 import time
+from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import urlopen
 
 from test_iptv_cuid_preview import NETWORK, playlist
 
 
-def htsp_channels():
+def htsp_channels(playback=None):
     def encode(fields):
         output = b""
         for name, value in fields.items():
@@ -55,9 +59,52 @@ def htsp_channels():
             size, = struct.unpack(">I", stream.read(4))
             event = decode(stream.read(size))
             if event.get("method") == "initialSyncCompleted":
+                if playback:
+                    name, verify = playback
+                    conn.sendall(encode({"method": "subscribe", "subscriptionId": 1,
+                                         "channelId": channels[name], "weight": 100, "seq": 3}))
+                    for _ in range(500):
+                        size, = struct.unpack(">I", stream.read(4))
+                        status = decode(stream.read(size))
+                        assert not status.get("error"), status
+                        if status.get("method") == "muxpkt":
+                            verify()
+                            break
+                    else:
+                        raise AssertionError("no synthetic HTSP media")
                 return channels
             if event.get("method") == "channelAdd":
                 channels[event["channelName"]] = event["channelId"]
+
+
+@contextmanager
+def controlled_provider(media):
+    payload = media.read_bytes()
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "video/mp2t")
+            self.end_headers()
+            try:
+                while True:
+                    for offset in range(0, len(payload), 188 * 7):
+                        self.wfile.write(payload[offset:offset + 188 * 7])
+                        time.sleep(0.002)
+            except (BrokenPipeError, ConnectionResetError):
+                return
+
+    with ThreadingHTTPServer(("127.0.0.1", 29999), Handler) as server:
+        worker = threading.Thread(target=server.serve_forever)
+        worker.start()
+        try:
+            yield
+        finally:
+            server.shutdown()
+            worker.join()
 
 
 def add_metadata(data, update=False):
@@ -75,13 +122,15 @@ def add_metadata(data, update=False):
     return "\n".join(lines) + "\n"
 
 
-def run(binary, fault_library, structural):
+def run(binary, fault_library, structural, pvr_channels=False, activity_media=None):
     with tempfile.TemporaryDirectory() as work:
         root = Path(work)
         source = root / "playlist.m3u"
         config = root / "config"
         network = config / "input/iptv/networks" / NETWORK / "config"
         journal = network.parent / ".playlist-transition"
+        alloc_flag = root / "allocate-once"
+        historical = None
         original = add_metadata(playlist([(11, "Alpha", "EPG1", "account/1.ts"),
                              (12, "Beta", "EPG2", "account/2.ts"),
                              (13, "Gamma", "", "account/3.ts")]))
@@ -108,12 +157,13 @@ def run(binary, fault_library, structural):
                 return json.load(response)
 
         def grid(resource):
-            return api(resource + "/grid", {"limit": 16, "hidemode": "none"})["entries"]
+            return api(resource + "/grid", {"limit": 16, "hidemode": "none", "all": 1})["entries"]
 
         def launch(mode=None):
             env = os.environ.copy()
             if mode:
-                env.update(LD_PRELOAD=str(fault_library), IPTV_REPLAY_FAULT=mode)
+                env.update(LD_PRELOAD=str(fault_library), IPTV_REPLAY_FAULT=mode,
+                           IPTV_ALLOC_FLAG=str(alloc_flag))
             return subprocess.Popen([
                 str(binary), "-c", str(config), "-C", "--noacl", "--nosatipcli",
                 "--http_port", "29981", "--htsp_port", "29982", "--bindaddr", "127.0.0.1",
@@ -155,16 +205,21 @@ def run(binary, fault_library, structural):
             services = grid("mpegts/service")
             assert len(services) == expected_count
             channels = {}
+            retired_channel = None
             for service in services:
-                if structural and service["multiplex_uuid"] == first["Delta"]["uuid"]:
+                retired = structural and service["multiplex_uuid"] == first["Delta"]["uuid"]
+                if retired and not pvr_channels:
                     continue
                 settings = {"services": [service["uuid"]]}
-                if service["multiplex_uuid"] != first["Alpha"]["uuid"]:
+                if service["multiplex_uuid"] != first["Alpha"]["uuid"] and not retired:
                     settings["name"] = service["uuid"]
                 channel = api("channel/create", {"conf": json.dumps(settings)})
-                channels[channel["uuid"]] = {service["uuid"]}
+                if retired:
+                    retired_channel = channel["uuid"]
+                else:
+                    channels[channel["uuid"]] = {service["uuid"]}
             htsp_before = htsp_channels()
-            assert len(htsp_before) == 3 and "Alpha" in htsp_before, htsp_before
+            assert len(htsp_before) == (4 if pvr_channels else 3) and "Alpha" in htsp_before, htsp_before
             current = plan()
             assert current["changed_cuid"] == 3, current
             api("idnode/save", {"node": json.dumps({"uuid": NETWORK, "priority": 2})})
@@ -181,6 +236,51 @@ def run(binary, fault_library, structural):
                 attested = {"add": ["14"], "remove": [first["Delta"]["uuid"]]}
                 assert stage(plan()["revision"])["reason"] == "addition_not_attested"
                 attested = {"add": ["15"], "remove": [first["Delta"]["uuid"]]}
+                if pvr_channels:
+                    assert stage(plan()["revision"])["reason"] == "removal_has_references"
+                    attested.update(add_channels=["15"], retire_channels=[retired_channel])
+            if activity_media:
+                recordings = root / "recordings"
+                recordings.mkdir()
+                profile = grid("dvr/config")[0]["uuid"]
+                api("idnode/save", {"node": json.dumps({
+                    "uuid": profile, "storage": str(recordings),
+                })})
+
+                def verify_active():
+                    nonlocal historical
+                    assert stage(plan()["revision"])["reason"] == "network_has_active_or_pending_dvr"
+                    starts = int(time.time()) + 2
+                    historical = api("dvr/entry/create", {"conf": json.dumps({
+                        "enabled": True, "channel": retired_channel, "config_name": profile,
+                        "start": starts, "stop": starts + 90,
+                        "start_extra": 0, "stop_extra": 0, "title": {"eng": "Synthetic history"},
+                        "disp_title": "Synthetic history",
+                    })})["uuid"]
+                    for _ in range(60):
+                        media_files = list(recordings.rglob("*.ts"))
+                        if any(path.stat().st_size for path in media_files):
+                            break
+                        time.sleep(0.2)
+                    else:
+                        raise AssertionError("DVR did not record synthetic media")
+                    assert stage(plan()["revision"])["reason"] == "network_has_active_or_pending_dvr"
+                    print("active_htsp_and_dvr_deferred", flush=True)
+
+                with controlled_provider(activity_media):
+                    htsp_channels(("Delta", verify_active))
+                    assert stage(plan()["revision"])["reason"] == "network_has_active_or_pending_dvr"
+                    api("dvr/entry/stop", {"uuid": historical})
+                    for _ in range(100):
+                        if not api("status/subscriptions")["entries"]:
+                            break
+                        time.sleep(0.1)
+                    else:
+                        raise AssertionError("subscriptions did not finish")
+                recording_file = next(recordings.rglob("*.ts"))
+                recorded = recording_file.read_bytes()
+                assert recorded
+                print("active_services_finished", flush=True)
             grouped = target.replace('tvg-chno="21"', 'tvg-chno="21" group-title="New managed group"', 1)
             assert stage(plan(grouped)["revision"], grouped)["reason"] == "transactional_group_change_unsupported"
             assert not journal.exists()
@@ -192,6 +292,17 @@ def run(binary, fault_library, structural):
             assert stage(plan()["revision"])["reason"] == "network_has_active_or_pending_dvr"
             api("dvr/entry/cancel", {"uuid": timer})
             if fault_library:
+                revision = plan()["revision"]
+                alloc_flag.touch()
+                try:
+                    stage(revision)
+                except HTTPError as error:
+                    assert 400 <= error.code < 600
+                else:
+                    raise AssertionError("allocation fault did not reject staging")
+                assert not alloc_flag.exists() and not journal.exists()
+                assert source.read_text() == original
+                print("allocation_failure_no_decision", flush=True)
                 assert stage(plan()["revision"])["reason"] == "journal_write_failed"
                 assert not journal.exists()
                 print("stage_io_no_journal_or_mutation", flush=True)
@@ -225,16 +336,20 @@ def run(binary, fault_library, structural):
             if structural:
                 modes += ("retire_kill",)
             modes += ("playlist_eio", "playlist_enospc", "playlist_kill")
+            if pvr_channels:
+                modes += ("channel_eio", "channel_enospc", "channel_kill", "channel_eio")
             for mode in modes:
                 child = launch(mode)
                 try:
-                    if mode in ("kill", "retire_kill", "playlist_kill"):
+                    if mode in ("kill", "retire_kill", "playlist_kill", "channel_kill"):
                         assert child.wait(timeout=15) == -signal.SIGKILL
                     else:
                         wait(child, 0)
                         assert not grid("mpegts/network")[0]["enabled"]
+                        if mode.startswith("channel_"):
+                            assert "Epsilon" not in htsp_channels()
                     assert journal.is_file()
-                    expected = target if mode == "playlist_kill" else original
+                    expected = target if mode.startswith("channel_") or mode == "playlist_kill" else original
                     assert source.read_text() == expected
                     print(mode, "journal_retained", flush=True)
                 finally:
@@ -266,14 +381,37 @@ def run(binary, fault_library, structural):
                 assert all(row["uuid"] != first["Delta"]["uuid"] for row in rows.values())
                 assert sum(r["multiplex_uuid"] == rows["Epsilon"]["uuid"] for r in now_services) == 1
                 attested = None
-            assert {row["uuid"]: set(row["services"]) for row in grid("channel")} == channels
+            all_channels = {row["uuid"]: row for row in grid("channel")}
+            if pvr_channels:
+                preserved_channels = {uid: set(all_channels[uid]["services"]) for uid in channels}
+                assert preserved_channels == channels
+                assert not all_channels[retired_channel]["enabled"]
+                assert all_channels[retired_channel]["services"] == []
+                new_service = next(r["uuid"] for r in now_services
+                                   if r["multiplex_uuid"] == rows["Epsilon"]["uuid"])
+                new_channel, = [r for r in all_channels.values() if new_service in r["services"]]
+                assert new_channel["enabled"] and new_channel["uuid"] != retired_channel
+            else:
+                assert {uid: set(row["services"]) for uid, row in all_channels.items()} == channels
+            if historical:
+                assert any(row["uuid"] == historical for row in grid("dvr/entry"))
+                assert recording_file.read_bytes() == recorded
+                with urlopen(f"http://127.0.0.1:29981/dvrfile/{historical}", timeout=5) as response:
+                    assert response.read(len(recorded) + 1) == recorded
+                print("historical_recording_preserved", flush=True)
             assert stage(plan()["revision"])["status"] == "unchanged"
             assert not journal.exists()
             htsp_after = dict(htsp_before)
             htsp_after["Alpha renamed"] = htsp_after.pop("Alpha")
-            assert htsp_channels() == htsp_after
+            actual_htsp = htsp_channels()
+            if pvr_channels:
+                htsp_after.pop("Delta")
+                assert actual_htsp.pop("Epsilon") not in htsp_before.values()
+            assert actual_htsp == htsp_after
             if structural:
                 attested = {"add": ["14"], "remove": [rows["Epsilon"]["uuid"]]}
+                if pvr_channels:
+                    attested.update(add_channels=["14"], retire_channels=[new_channel["uuid"]])
             reversed_stage = stage(plan(original)["revision"], original)
             assert reversed_stage.get("status") == "restart_required", reversed_stage
             print("restart_recovered_uuid_references_and_htsp", flush=True)
@@ -292,7 +430,11 @@ def run(binary, fault_library, structural):
             if structural:
                 assert "Epsilon" not in rows and rows["Delta"]["iptv_cuid"] == "14"
                 assert rows["Delta"]["uuid"] != first["Delta"]["uuid"]
-            assert htsp_channels() == htsp_before
+            actual_htsp = htsp_channels()
+            if pvr_channels:
+                assert actual_htsp.pop("Delta") != htsp_before["Delta"]
+                htsp_before.pop("Delta")
+            assert actual_htsp == htsp_before
             print("reverse_recovered_original_identity", flush=True)
         finally:
             stop(child)
@@ -303,5 +445,8 @@ if __name__ == "__main__":
     parser.add_argument("binary", type=Path)
     parser.add_argument("--fault-library", type=Path)
     parser.add_argument("--structural", action="store_true")
+    parser.add_argument("--pvr-channels", action="store_true")
+    parser.add_argument("--activity-media", type=Path)
     options = parser.parse_args()
-    run(options.binary.resolve(), options.fault_library, options.structural)
+    run(options.binary.resolve(), options.fault_library,
+        options.structural or options.pvr_channels, options.pvr_channels, options.activity_media)

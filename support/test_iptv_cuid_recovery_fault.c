@@ -10,12 +10,25 @@ int rename(const char *old, const char *path)
 {
   static unsigned matches;
   static int stage_injected;
+  static unsigned channel_matches;
   const char *mode = getenv("IPTV_REPLAY_FAULT");
   int (*next)(const char *, const char *) = dlsym(RTLD_NEXT, "rename");
   if (mode && !strcmp(mode, "stage") && strstr(path, "/.playlist-transition") &&
       !stage_injected++) {
     errno = EIO;
     return -1;
+  }
+  if (mode && !strncmp(mode, "channel_", 8) &&
+      strstr(path, "/channel/config/")) {
+    if (!strcmp(mode, "channel_eio") || !strcmp(mode, "channel_enospc")) {
+      errno = !strcmp(mode, "channel_eio") ? EIO : ENOSPC;
+      return -1;
+    }
+    if (!strcmp(mode, "channel_kill") && ++channel_matches == 2) {
+      int rc = next(old, path);
+      if (!rc) kill(getpid(), SIGKILL);
+      return rc;
+    }
   }
   if (mode && strstr(path, "/input/iptv/networks/") && strstr(path, "/muxes/")) {
     if (++matches == 2) {
@@ -59,4 +72,15 @@ int unlinkat(int dir, const char *path, int flags)
     return rc;
   }
   return next(dir, path, flags);
+}
+
+char *strdup(const char *text)
+{
+  const char *flag = getenv("IPTV_ALLOC_FLAG");
+  char *(*next)(const char *) = dlsym(RTLD_NEXT, "strdup");
+  if (flag && !strncmp(text, "#EXTM3U\n", 8) && !unlink(flag)) {
+    errno = ENOMEM;
+    return NULL;
+  }
+  return next(text);
 }

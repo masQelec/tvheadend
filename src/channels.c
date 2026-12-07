@@ -1454,6 +1454,17 @@ static memoryinfo_t channels_memoryinfo = {
 /**
  *
  */
+static htsmsg_t *channel_boot_blocked;
+
+void
+channel_block_at_startup(const char *uuid)
+{
+  if (!channel_boot_blocked)
+    channel_boot_blocked = htsmsg_create_map();
+  if (!htsmsg_field_find(channel_boot_blocked, uuid))
+    htsmsg_add_u32(channel_boot_blocked, uuid, 1);
+}
+
 void
 channel_init ( void )
 {
@@ -1478,7 +1489,19 @@ channel_init ( void )
   channel_in_load = 1;
   HTSMSG_FOREACH(f, c) {
     if (!(e = htsmsg_field_get_map(f))) continue;
-    (void)channel_create(htsmsg_field_name(f), e, NULL);
+    const char *uuid = htsmsg_field_name(f);
+    int blocked = channel_boot_blocked && htsmsg_field_find(channel_boot_blocked, uuid);
+    if (blocked) {
+      htsmsg_delete_field(e, "enabled");
+      htsmsg_add_bool(e, "enabled", 0);
+    }
+    ch = channel_create(uuid, e, NULL);
+    if (ch && blocked)
+      ch->ch_dont_save = 1;
+  }
+  if (channel_boot_blocked) {
+    htsmsg_destroy(channel_boot_blocked);
+    channel_boot_blocked = NULL;
   }
   channel_in_load = 0;
   htsmsg_destroy(c);
