@@ -1673,11 +1673,11 @@ http_client_close ( http_client_t *hc )
   /* A terminal run may have removed its poll registration but the
    * worker still owns the client until hc_running is cleared. */
   tvh_mutex_lock(&http_lock);
-  if (hc->hc_efd == http_poll || hc->hc_running) {
+  if ((http_poll && hc->hc_efd == http_poll) || hc->hc_running) {
     hc->hc_shutdown_wait = 1;
     while (hc->hc_running)
       tvh_cond_wait(&http_cond, &http_lock);
-    if (hc->hc_efd == http_poll) {
+    if (http_poll && hc->hc_efd == http_poll) {
       tvhpoll_rem1(hc->hc_efd, hc->hc_fd);
       TAILQ_REMOVE(&http_clients, hc, hc_link);
       hc->hc_efd = NULL;
@@ -1755,9 +1755,10 @@ http_client_done ( void )
   pthread_join(http_client_tid, NULL);
   tvh_pipe_close(&http_pipe);
   tvh_mutex_lock(&http_lock);
-  TAILQ_FOREACH(hc, &http_clients, hc_link)
-    if (hc->hc_efd == http_poll)
-      hc->hc_efd = NULL;
+  while ((hc = TAILQ_FIRST(&http_clients)) != NULL) {
+    TAILQ_REMOVE(&http_clients, hc, hc_link);
+    hc->hc_efd = NULL;
+  }
   tvhpoll_destroy(http_poll);
   http_poll = NULL;
   tvh_mutex_unlock(&http_lock);
