@@ -29,3 +29,21 @@ int rename(const char *old, const char *path)
   }
   return next(old, path);
 }
+
+int renameat(int olddir, const char *old, int dir, const char *path)
+{
+  const char *mode = getenv("IPTV_REPLAY_FAULT");
+  int (*next)(int, const char *, int, const char *) = dlsym(RTLD_NEXT, "renameat");
+  if (mode && !strcmp(path, "playlist.m3u")) {
+    if (!strcmp(mode, "playlist_eio") || !strcmp(mode, "playlist_enospc")) {
+      errno = !strcmp(mode, "playlist_eio") ? EIO : ENOSPC;
+      return -1;
+    }
+    if (!strcmp(mode, "playlist_kill")) {
+      int rc = next(olddir, old, dir, path);
+      if (!rc) kill(getpid(), SIGKILL);
+      return rc;
+    }
+  }
+  return next(olddir, old, dir, path);
+}

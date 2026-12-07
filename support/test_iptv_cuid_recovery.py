@@ -60,6 +60,21 @@ def htsp_channels():
                 channels[event["channelName"]] = event["channelId"]
 
 
+def add_metadata(data, update=False):
+    lines = []
+    position = 0
+    for line in data.splitlines():
+        if line.startswith("#EXTINF:"):
+            position += 1
+            header, name = line.split(",", 1)
+            number = position + (20 if update else 0)
+            icon = "updated" if update else "original"
+            line = (f'{header} tvg-chno="{number}" tvg-logo="http://127.0.0.1/{icon}.png"'
+                    f',{name}')
+        lines.append(line)
+    return "\n".join(lines) + "\n"
+
+
 def run(binary, fault_library):
     with tempfile.TemporaryDirectory() as work:
         root = Path(work)
@@ -67,13 +82,13 @@ def run(binary, fault_library):
         config = root / "config"
         network = config / "input/iptv/networks" / NETWORK / "config"
         journal = network.parent / ".playlist-transition"
-        original = playlist([(11, "Alpha", "EPG1", "account/1.ts"),
+        original = add_metadata(playlist([(11, "Alpha", "EPG1", "account/1.ts"),
                              (12, "Beta", "EPG2", "account/2.ts"),
-                             (13, "Gamma", "EPG3", "account/3.ts")])
+                             (13, "Gamma", "", "account/3.ts")]))
         source.write_text(original)
-        target = playlist([(12, "Alpha", "EPG1", "account/1.m3u8"),
+        target = add_metadata(playlist([(12, "Alpha renamed", "EPG1", "account/1.m3u8"),
                            (13, "Beta", "EPG2", "account/2.m3u8"),
-                           (11, "Gamma", "EPG3", "account/3.m3u8")])
+                           (11, "Gamma", "EPG3", "account/3.m3u8")]), update=True)
         network.parent.mkdir(parents=True)
         network.write_text(json.dumps({
             "class": "iptv_auto_network", "networkname": "CUID commit fixture",
@@ -135,16 +150,16 @@ def run(binary, fault_library):
             assert len(services) == 3
             channels = {}
             for service in services:
-                channel = api("channel/create", {"conf": json.dumps({
-                    "name": service["uuid"], "services": [service["uuid"]],
-                })})
+                settings = {"services": [service["uuid"]]}
+                if service["multiplex_uuid"] != first["Alpha"]["uuid"]:
+                    settings["name"] = service["uuid"]
+                channel = api("channel/create", {"conf": json.dumps(settings)})
                 channels[channel["uuid"]] = {service["uuid"]}
             htsp_before = htsp_channels()
-            assert len(htsp_before) == 3, htsp_before
+            assert len(htsp_before) == 3 and "Alpha" in htsp_before, htsp_before
             current = plan()
             assert current["changed_cuid"] == 3, current
-            assert stage(current["revision"])["reason"] == "network_must_be_disabled"
-            api("idnode/save", {"node": json.dumps({"uuid": NETWORK, "enabled": False})})
+            api("idnode/save", {"node": json.dumps({"uuid": NETWORK, "priority": 2})})
             assert stage(current["revision"])["reason"] == "stale_plan"
             incomplete = target.splitlines(keepends=True)
             incomplete = "".join(incomplete[:-2])
@@ -165,22 +180,39 @@ def run(binary, fault_library):
             with ThreadPoolExecutor(max_workers=2) as requests:
                 decisions = list(requests.map(stage, (revision, revision)))
             assert sum(item.get("status") == "restart_required" for item in decisions) == 1, decisions
-            assert sum(item.get("reason") == "network_must_be_disabled" for item in decisions) == 1, decisions
+            assert sum(item.get("reason") == "transition_already_pending" for item in decisions) == 1, decisions
+            assert source.read_text() == original
             assert journal.is_file()
             assert journal.stat().st_mode & 0o077 == 0
             assert {row["iptv_cuid"] for row in grid("mpegts/mux")} == {str(row["iptv_cuid"]) for row in first.values()}, [(r["iptv_sname"],r["iptv_cuid"]) for r in grid("mpegts/mux")]
         finally:
             stop(child, force=True)
 
+        edited = original + "# concurrent local edit\n"
+        source.write_text(edited)
+        child = launch()
+        try:
+            wait(child, 0)
+            assert not grid("mpegts/network")[0]["enabled"]
+            assert journal.is_file()
+            assert source.read_text() == edited
+            print("concurrent_playlist_edit_blocks_recovery", flush=True)
+        finally:
+            stop(child)
+        source.write_text(original)
+
         if fault_library:
-            for mode in ("io", "io", "kill"):
+            for mode in ("io", "io", "kill", "playlist_eio", "playlist_enospc", "playlist_kill"):
                 child = launch(mode)
                 try:
-                    if mode == "kill":
+                    if mode in ("kill", "playlist_kill"):
                         assert child.wait(timeout=15) == -signal.SIGKILL
                     else:
                         wait(child, 0)
+                        assert not grid("mpegts/network")[0]["enabled"]
                     assert journal.is_file()
+                    expected = target if mode == "playlist_kill" else original
+                    assert source.read_text() == expected
                     print(mode, "journal_retained", flush=True)
                 finally:
                     stop(child)
@@ -189,16 +221,26 @@ def run(binary, fault_library):
         try:
             rows = {row["iptv_sname"]: row for row in wait(child, 3)}
             assert not journal.exists()
-            for name, cuid in {"Alpha": "12", "Beta": "13", "Gamma": "11"}.items():
-                assert rows[name]["uuid"] == first[name]["uuid"]
-                assert rows[name]["iptv_cuid"] == cuid
-                assert rows[name]["iptv_url"].endswith(".m3u8")
+            assert source.read_text() == target
+            assert grid("mpegts/network")[0]["enabled"]
+            for position, (old_name, new_name, cuid) in enumerate((
+                ("Alpha", "Alpha renamed", "12"), ("Beta", "Beta", "13"), ("Gamma", "Gamma", "11"),
+            ), 21):
+                row = rows[new_name]
+                assert row["uuid"] == first[old_name]["uuid"]
+                assert row["iptv_cuid"] == cuid
+                assert row["iptv_url"].endswith(".m3u8")
+                assert row["iptv_icon"].endswith("/updated.png")
+                assert float(row["channel_number"]) == position, row["channel_number"]
+            assert rows["Gamma"]["iptv_epgid"] == "EPG3"
             assert {(r["uuid"], r["multiplex_uuid"]) for r in grid("mpegts/service")} == {
                 (r["uuid"], r["multiplex_uuid"]) for r in services}
             assert {row["uuid"]: set(row["services"]) for row in grid("channel")} == channels
             assert stage(plan()["revision"])["status"] == "unchanged"
             assert not journal.exists()
-            assert htsp_channels() == htsp_before
+            htsp_after = dict(htsp_before)
+            htsp_after["Alpha renamed"] = htsp_after.pop("Alpha")
+            assert htsp_channels() == htsp_after
             reversed_stage = stage(plan(original)["revision"], original)
             assert reversed_stage.get("status") == "restart_required", reversed_stage
             print("restart_recovered_uuid_references_and_htsp", flush=True)
@@ -209,8 +251,10 @@ def run(binary, fault_library):
         try:
             rows = {row["iptv_sname"]: row for row in wait(child, 3)}
             assert not journal.exists()
+            assert source.read_text() == original
+            assert grid("mpegts/network")[0]["enabled"]
             for name in first:
-                for key in ("uuid", "iptv_cuid", "iptv_url"):
+                for key in ("uuid", "iptv_cuid", "iptv_url", "iptv_icon", "channel_number"):
                     assert rows[name][key] == first[name][key]
             assert htsp_channels() == htsp_before
             print("reverse_recovered_original_identity", flush=True)
