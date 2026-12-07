@@ -20,6 +20,7 @@
 #include "tvheadend.h"
 #include "http.h"
 #include "iptv_private.h"
+#include "input/mpegts/mpegts_mux_sched.h"
 #include "channels.h"
 #include "dvr/dvr.h"
 #include "htsp_server.h"
@@ -1941,19 +1942,39 @@ iptv_transition_settings(htsmsg_t *record, htsmsg_t *row)
   return 0;
 }
 
+static char *
+iptv_transition_record_hash(htsmsg_t *record)
+{
+  char *data = htsmsg_json_serialize_to_str(record, 0);
+  char *hash = data ? sha256sum(data, 1) : NULL;
+
+  free(data);
+  return hash;
+}
+
+static int
+iptv_transition_record_matches(htsmsg_t *record, const char *expected)
+{
+  char *hash = iptv_transition_record_hash(record);
+  int same = hash && iptv_cuid_same_text(hash, expected);
+
+  free(hash);
+  return same;
+}
+
 /* Replay the durable decision before creating any of the affected idnodes. */
 int
 iptv_auto_recover_playlist(iptv_network_t *in)
 {
   char ubuf[UUID_HEX_SIZE], directory[PATH_MAX];
   const char *uuid = idnode_uuid_as_str(&in->mn_id, ubuf);
-  htsmsg_t *journal, *rows, *muxes, *records;
+  htsmsg_t *journal, *rows, *muxes, *records, *retired;
   htsmsg_field_t *field;
   const char *playlist = NULL;
   char *old_hash = NULL, *new_hash = NULL;
   int fd, playlist_dir = -1, replace = 0, rc = -1;
   int enabled = in->mn_enabled, version;
-  size_t count = 0, expected = 0;
+  size_t accounted = 0, expected = 0;
 
   if (!hts_settings_exists(IPTV_TRANSITION_MARKER, uuid))
     return 0;
@@ -1962,10 +1983,11 @@ iptv_auto_recover_playlist(iptv_network_t *in)
   rows = journal ? htsmsg_get_map(journal, "muxes") : NULL;
   muxes = hts_settings_load_r(1, IPTV_MUX_SETTINGS, uuid);
   records = htsmsg_create_map();
+  retired = htsmsg_create_map();
   version = journal ? htsmsg_get_u32_or_default(journal, "version", 0) : 0;
-  if (!rows || !muxes || (version != 1 && version != 2))
+  if (!rows || !muxes || (version != 1 && version != 2 && version != 3))
     goto done;
-  if (version == 2) {
+  if (version >= 2) {
     const char *current_url = htsmsg_get_str(journal, "playlist_url");
     const char *prior_hash = htsmsg_get_str(journal, "playlist_old");
     playlist = htsmsg_get_str(journal, "playlist");
@@ -1991,21 +2013,56 @@ iptv_auto_recover_playlist(iptv_network_t *in)
     const char *id = htsmsg_field_name(field);
     htsmsg_t *row = htsmsg_field_get_map(field);
     htsmsg_t *record;
-    if (!row || !iptv_transition_uuid(id) || htsmsg_get_map(records, id))
+    htsmsg_t *added;
+    const char *retire_hash;
+
+    if (!row || !iptv_transition_uuid(id) ||
+        htsmsg_get_map(records, id) || htsmsg_field_find(retired, id))
       goto done;
     record = htsmsg_get_map(muxes, id);
-    if (!record || iptv_transition_settings(record, row))
+    if (record) accounted++;
+    added = version == 3 ? htsmsg_get_map(row, "create") : NULL;
+    retire_hash = version == 3 ? htsmsg_get_str(row, "retire_hash") : NULL;
+    if (retire_hash) {
+      if (added || (record && !iptv_transition_record_matches(record, retire_hash)))
+        goto done;
+      htsmsg_add_u32(retired, id, 1);
+      continue;
+    }
+    if (added) {
+      if (record && !iptv_transition_record_matches(record, htsmsg_get_str(row, "create_hash")))
+        goto done;
+      record = added;
+    } else if (!record || iptv_transition_settings(record, row)) {
       goto done;
+    }
     htsmsg_add_msg(records, id, htsmsg_copy(record));
-    count++;
   }
-  if (!count || count != expected)
+  if (htsmsg_is_empty(records) || accounted != expected)
     goto done;
   HTSMSG_FOREACH(field, records)
     if (hts_settings_save_durable(htsmsg_field_get_map(field), IPTV_MUX_SETTINGS "/%s",
                                   uuid, htsmsg_field_name(field)))
       goto done;
-  if (version == 2) {
+  if (!htsmsg_is_empty(retired)) {
+    if (snprintf(directory, sizeof(directory), "%s/" IPTV_MUX_SETTINGS,
+                 hts_settings_get_root(), uuid) >= sizeof(directory))
+      goto done;
+    fd = tvh_open(directory, O_RDONLY | O_DIRECTORY | O_NOFOLLOW, 0);
+    if (fd < 0) goto done;
+    HTSMSG_FOREACH(field, retired) {
+      if (unlinkat(fd, htsmsg_field_name(field), 0) && errno != ENOENT) {
+        close(fd);
+        goto done;
+      }
+    }
+    if (fsync(fd)) {
+      close(fd);
+      goto done;
+    }
+    close(fd);
+  }
+  if (version >= 2) {
     char *current_hash = iptv_transition_playlist_hash(playlist_dir);
     int unchanged = current_hash && !strcmp(current_hash, old_hash);
     free(current_hash);
@@ -2026,11 +2083,12 @@ done:
   free(old_hash);
   free(new_hash);
   if (playlist_dir >= 0) close(playlist_dir);
-  if (!rc && version == 2)
+  if (!rc && version >= 2)
     in->mn_enabled = enabled;
   if (journal) htsmsg_destroy(journal);
   if (muxes) htsmsg_destroy(muxes);
   htsmsg_destroy(records);
+  htsmsg_destroy(retired);
   if (rc)
     tvherror(LS_IPTV, "IPTV transition recovery blocked for network %s", uuid);
   else
@@ -2067,7 +2125,7 @@ iptv_transition_metadata(iptv_network_t *in, htsmsg_t *row, htsmsg_t *item,
   htsmsg_add_str(metadata, "iptv_epgid", epg);
   htsmsg_add_str(metadata, "iptv_icon", logo);
   htsmsg_add_str(metadata, "channel_number", str);
-  return strcmp(im->mm_iptv_svcname ?: "", name) ||
+  return !im || strcmp(im->mm_iptv_svcname ?: "", name) ||
          strcmp(im->mm_iptv_epgid ?: "", epg) ||
          strcmp(im->mm_iptv_icon ?: "", logo) ||
          im->mm_iptv_chnum != chnum;
@@ -2091,9 +2149,105 @@ iptv_transition_mux_busy(mpegts_mux_t *mm)
   return 0;
 }
 
+static int
+iptv_transition_attested(htsmsg_t *list, const char *value)
+{
+  htsmsg_field_t *field;
+  int matches = 0;
+
+  if (list) HTSMSG_FOREACH(field, list)
+    if (iptv_cuid_same_text(htsmsg_field_get_str(field), value))
+      matches++;
+  return matches == 1;
+}
+
+static size_t
+iptv_transition_list_count(htsmsg_t *list)
+{
+  htsmsg_field_t *field;
+  size_t count = 0;
+
+  if (list) HTSMSG_FOREACH(field, list) count++;
+  return count;
+}
+
+static int
+iptv_transition_groups_changed(iptv_cuid_plan_t *entry)
+{
+  const char *before = entry->mux ? entry->mux->mm_iptv_tags : NULL;
+  const char *after = htsmsg_get_str(entry->item, "tvh-tags");
+
+  if (!after) after = htsmsg_get_str(entry->item, "group-title");
+  before = before ?: "";
+  after = after ?: "";
+  while (*after && *before == (*after == '|' ? '\n' : *after)) {
+    before++;
+    after++;
+  }
+  return *before || *after;
+}
+
+static int
+iptv_transition_mux_referenced(mpegts_mux_t *mm, const char *id)
+{
+  mpegts_service_t *ms;
+  mpegts_mux_sched_t *schedule;
+
+  if (((iptv_mux_t *)mm)->mm_iptv_managed_tag_links &&
+      *((iptv_mux_t *)mm)->mm_iptv_managed_tag_links)
+    return 1;
+  LIST_FOREACH(schedule, &mpegts_mux_sched_all, mms_link)
+    if (iptv_cuid_same_text(schedule->mms_mux, id))
+      return 1;
+  LIST_FOREACH(ms, &mm->mm_services, s_dvb_mux_link)
+    if (!LIST_EMPTY(&ms->s_channels) || !LIST_EMPTY(&ms->s_subscriptions) ||
+        !LIST_EMPTY(&ms->s_lcns) || ms->s_masters.is_count || ms->s_slaves.is_count)
+      return 1;
+  return 0;
+}
+
+static int
+iptv_transition_new_mux(iptv_network_t *in, htsmsg_t *rows,
+                        iptv_cuid_plan_t *entry, size_t position)
+{
+  tvh_uuid_t mux_uuid, service_uuid;
+  char mux_id[UUID_HEX_SIZE], service_id[UUID_HEX_SIZE];
+  htsmsg_t *row, *record, *conf, *service, *metadata;
+  htsmsg_field_t *field;
+  char *hash;
+
+  if (!in->in_service_id || uuid_set(&mux_uuid, NULL) || uuid_set(&service_uuid, NULL))
+    return -1;
+  uuid_get_hex(&mux_uuid, mux_id);
+  uuid_get_hex(&service_uuid, service_id);
+  if (idnode_find(mux_id, NULL, NULL) || idnode_find(service_id, NULL, NULL) ||
+      htsmsg_field_find(rows, mux_id))
+    return -1;
+  row = htsmsg_add_msg(rows, mux_id, htsmsg_create_map());
+  record = htsmsg_add_msg(row, "create", htsmsg_create_map());
+  conf = htsmsg_add_msg(record, "config", htsmsg_create_map());
+  htsmsg_add_str(conf, "iptv_cuid", htsmsg_get_str(entry->item, "CUID"));
+  htsmsg_add_str(conf, "iptv_url", entry->url);
+  htsmsg_add_str(conf, "iptv_url_cmpid", entry->url);
+  htsmsg_add_str(conf, "iptv_muxname", htsmsg_get_str(entry->item, "m3u-name") ?: "");
+  iptv_transition_metadata(in, row, entry->item, position, NULL);
+  metadata = htsmsg_get_map(row, "metadata");
+  HTSMSG_FOREACH(field, metadata)
+    htsmsg_copy_field(conf, htsmsg_field_name(field), metadata, htsmsg_field_name(field));
+  service = htsmsg_add_msg(htsmsg_add_msg(conf, "services", htsmsg_create_map()),
+                           service_id, htsmsg_create_map());
+  htsmsg_add_u32(service, "sid", in->in_service_id);
+  htsmsg_add_u32(service, "dvb_servicetype", 1);
+  hash = iptv_transition_record_hash(record);
+  if (!hash) return -1;
+  htsmsg_add_str(row, "create_hash", hash);
+  free(hash);
+  return 0;
+}
+
 static const char *
 iptv_auto_stage_playlist(iptv_network_t *in, iptv_cuid_plan_t *plan, size_t count,
-                         const char *playlist, htsmsg_t *result)
+                         const char *playlist, htsmsg_t *attested, htsmsg_t *result)
 {
   char ubuf[UUID_HEX_SIZE];
   const char *uuid = idnode_uuid_as_str(&in->mn_id, ubuf);
@@ -2105,13 +2259,36 @@ iptv_auto_stage_playlist(iptv_network_t *in, iptv_cuid_plan_t *plan, size_t coun
 
   if (in->in_transition_pending)
     return "transition_already_pending";
-  if (htsmsg_get_u32_or_default(result, "unmatched_old", 1) ||
-      htsmsg_get_u32_or_default(result, "unmatched_new", 1))
+  htsmsg_t *add = attested ? htsmsg_get_list(attested, "add") : NULL;
+  htsmsg_t *remove = attested ? htsmsg_get_list(attested, "remove") : NULL;
+  mpegts_mux_t *mm;
+  size_t removed = 0;
+
+  if (htsmsg_get_u32_or_default(result, "unmatched_old", 1) != iptv_transition_list_count(remove) ||
+      htsmsg_get_u32_or_default(result, "unmatched_new", 1) != iptv_transition_list_count(add))
     return "complete_identity_mapping_required";
+  if (htsmsg_get_u32_or_default(result, "ambiguous", 0) ||
+      htsmsg_get_u32_or_default(result, "unresolved_cuid", 0))
+    return "unresolved_identity";
   for (i = 0; i < count; i++) {
-    if (!plan[i].mux) return "complete_identity_mapping_required";
-    if (iptv_transition_mux_busy((mpegts_mux_t *)plan[i].mux))
+    if (!plan[i].mux && !iptv_transition_attested(add, htsmsg_get_str(plan[i].item, "CUID")))
+      return "addition_not_attested";
+    if (iptv_transition_groups_changed(&plan[i]))
+      return "transactional_group_change_unsupported";
+  }
+  LIST_FOREACH(mm, &in->mn_muxes, mm_network_link) {
+    char mbuf[UUID_HEX_SIZE];
+    const char *id;
+    if (iptv_transition_mux_busy(mm))
       return "network_has_active_or_pending_dvr";
+    for (i = 0; i < count && plan[i].mux != (iptv_mux_t *)mm; i++);
+    if (i != count) continue;
+    id = idnode_uuid_as_str(&mm->mm_id, mbuf);
+    if (!iptv_transition_attested(remove, id))
+      return "removal_not_attested";
+    if (iptv_transition_mux_referenced(mm, id))
+      return "removal_has_references";
+    removed++;
   }
   dir = iptv_transition_playlist_directory(in->in_url);
   if (dir < 0) return "local_playlist_required";
@@ -2124,7 +2301,7 @@ iptv_auto_stage_playlist(iptv_network_t *in, iptv_cuid_plan_t *plan, size_t coun
     return "playlist_snapshot_failed";
   }
   journal = htsmsg_create_map();
-  htsmsg_add_u32(journal, "version", 2);
+  htsmsg_add_u32(journal, "version", 3);
   htsmsg_add_u32(journal, "enabled", in->mn_enabled != 0);
   htsmsg_add_str(journal, "playlist_url", in->in_url);
   htsmsg_add_str(journal, "playlist_old", prior_hash);
@@ -2138,7 +2315,12 @@ iptv_auto_stage_playlist(iptv_network_t *in, iptv_cuid_plan_t *plan, size_t coun
     char mbuf[UUID_HEX_SIZE];
     const char *id, *cuid;
     htsmsg_t *row, *record;
-    if (!im || !im->mm_iptv_url || !im->mm_iptv_cuid)
+    if (!im) {
+      if (iptv_transition_new_mux(in, rows, &plan[i], i)) goto done;
+      changes = 1;
+      continue;
+    }
+    if (!im->mm_iptv_url || !im->mm_iptv_cuid)
       goto done;
     id = idnode_uuid_as_str(&im->mm_id, mbuf);
     cuid = htsmsg_get_str(plan[i].item, "CUID");
@@ -2159,6 +2341,25 @@ iptv_auto_stage_playlist(iptv_network_t *in, iptv_cuid_plan_t *plan, size_t coun
     htsmsg_destroy(record);
     changes |= strcmp(cuid, im->mm_iptv_cuid) != 0 ||
                strcmp(plan[i].url, im->mm_iptv_url_cmpid ?: "") != 0;
+  }
+  if (removed) {
+    htsmsg_field_t *field;
+    HTSMSG_FOREACH(field, remove) {
+      const char *id = htsmsg_field_get_str(field);
+      htsmsg_t *record, *row;
+      char *hash;
+      if (!iptv_transition_uuid(id) || htsmsg_field_find(rows, id))
+        goto done;
+      record = hts_settings_load(IPTV_MUX_SETTINGS "/%s", uuid, id);
+      if (!record) goto done;
+      hash = iptv_transition_record_hash(record);
+      htsmsg_destroy(record);
+      if (!hash) goto done;
+      row = htsmsg_add_msg(rows, id, htsmsg_create_map());
+      htsmsg_add_str(row, "retire_hash", hash);
+      free(hash);
+    }
+    changes = 1;
   }
   if (!changes) {
     htsmsg_add_str(result, "status", "unchanged");
@@ -2210,7 +2411,7 @@ iptv_auto_playlist_revision(iptv_network_t *in, const char *playlist,
 int
 iptv_auto_preview_playlist(iptv_network_t *in, const char *playlist,
                            const char *transport_origin, const char *expected_revision,
-                           htsmsg_t *result)
+                           const char *identity_changes, htsmsg_t *result)
 {
   http_arg_list_t remove_args, ignore_args;
   htsmsg_t *parsed, *items;
@@ -2250,8 +2451,16 @@ iptv_auto_preview_playlist(iptv_network_t *in, const char *playlist,
       if (iptv_reconcile_cuids(in, items, &remove_args, &ignore_args,
                               in->in_ignore_path, expected_revision ? &plan : NULL,
                               &plan_count, result, transport_origin) > 0 &&
-          expected_revision)
-        reason = iptv_auto_stage_playlist(in, plan, plan_count, playlist, result);
+          expected_revision) {
+        htsmsg_t *attested = NULL;
+        if (identity_changes && (strnlen(identity_changes, 300001) > 300000 ||
+            !(attested = htsmsg_json_deserialize(identity_changes)))) {
+          reason = "invalid_identity_attestation";
+        } else {
+          reason = iptv_auto_stage_playlist(in, plan, plan_count, playlist, attested, result);
+        }
+        if (attested) htsmsg_destroy(attested);
+      }
     }
     if (reason) htsmsg_add_str(result, "reason", reason);
     if (plan) iptv_cuid_plan_free(plan, plan_count);

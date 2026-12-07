@@ -75,7 +75,7 @@ def add_metadata(data, update=False):
     return "\n".join(lines) + "\n"
 
 
-def run(binary, fault_library):
+def run(binary, fault_library, structural):
     with tempfile.TemporaryDirectory() as work:
         root = Path(work)
         source = root / "playlist.m3u"
@@ -85,10 +85,15 @@ def run(binary, fault_library):
         original = add_metadata(playlist([(11, "Alpha", "EPG1", "account/1.ts"),
                              (12, "Beta", "EPG2", "account/2.ts"),
                              (13, "Gamma", "", "account/3.ts")]))
-        source.write_text(original)
         target = add_metadata(playlist([(12, "Alpha renamed", "EPG1", "account/1.m3u8"),
                            (13, "Beta", "EPG2", "account/2.m3u8"),
                            (11, "Gamma", "EPG3", "account/3.m3u8")]), update=True)
+        if structural:
+            original += playlist([(14, "Delta", "EPG4", "account/4.ts")]).split("\n", 1)[1]
+            target += playlist([(15, "Epsilon", "EPG5", "account/5.m3u8")]).split("\n", 1)[1]
+        source.write_text(original)
+        expected_count = 4 if structural else 3
+        attested = None
         network.parent.mkdir(parents=True)
         network.write_text(json.dumps({
             "class": "iptv_auto_network", "networkname": "CUID commit fixture",
@@ -137,19 +142,22 @@ def run(binary, fault_library):
             })
 
         def stage(revision, candidate=target):
-            return api("mpegts/network/stage_playlist", {
-                "uuid": NETWORK, "playlist": candidate, "revision": revision,
-                "transport_origin": "http://127.0.0.1:29999",
-            })
+            options = {"uuid": NETWORK, "playlist": candidate, "revision": revision,
+                       "transport_origin": "http://127.0.0.1:29999"}
+            if attested is not None:
+                options["identity_changes"] = json.dumps(attested)
+            return api("mpegts/network/stage_playlist", options)
 
         child = launch("stage" if fault_library else None)
         try:
-            rows = wait(child, 3)
+            rows = wait(child, expected_count)
             first = {row["iptv_sname"]: row for row in rows}
             services = grid("mpegts/service")
-            assert len(services) == 3
+            assert len(services) == expected_count
             channels = {}
             for service in services:
+                if structural and service["multiplex_uuid"] == first["Delta"]["uuid"]:
+                    continue
                 settings = {"services": [service["uuid"]]}
                 if service["multiplex_uuid"] != first["Alpha"]["uuid"]:
                     settings["name"] = service["uuid"]
@@ -164,6 +172,17 @@ def run(binary, fault_library):
             incomplete = target.splitlines(keepends=True)
             incomplete = "".join(incomplete[:-2])
             assert stage(plan(incomplete)["revision"], incomplete)["reason"] == "complete_identity_mapping_required"
+            assert not journal.exists()
+            if structural:
+                assert stage(plan()["revision"])["reason"] == "complete_identity_mapping_required"
+                without_alpha = "#EXTM3U\n" + "".join(original.splitlines(keepends=True)[3:])
+                attested = {"add": [], "remove": [first["Alpha"]["uuid"]]}
+                assert stage(plan(without_alpha)["revision"], without_alpha)["reason"] == "removal_has_references"
+                attested = {"add": ["14"], "remove": [first["Delta"]["uuid"]]}
+                assert stage(plan()["revision"])["reason"] == "addition_not_attested"
+                attested = {"add": ["15"], "remove": [first["Delta"]["uuid"]]}
+            grouped = target.replace('tvg-chno="21"', 'tvg-chno="21" group-title="New managed group"', 1)
+            assert stage(plan(grouped)["revision"], grouped)["reason"] == "transactional_group_change_unsupported"
             assert not journal.exists()
             start = int(time.time()) + 3600
             timer = api("dvr/entry/create", {"conf": json.dumps({
@@ -202,10 +221,14 @@ def run(binary, fault_library):
         source.write_text(original)
 
         if fault_library:
-            for mode in ("io", "io", "kill", "playlist_eio", "playlist_enospc", "playlist_kill"):
+            modes = ("io", "io", "kill")
+            if structural:
+                modes += ("retire_kill",)
+            modes += ("playlist_eio", "playlist_enospc", "playlist_kill")
+            for mode in modes:
                 child = launch(mode)
                 try:
-                    if mode in ("kill", "playlist_kill"):
+                    if mode in ("kill", "retire_kill", "playlist_kill"):
                         assert child.wait(timeout=15) == -signal.SIGKILL
                     else:
                         wait(child, 0)
@@ -219,7 +242,7 @@ def run(binary, fault_library):
 
         child = launch()
         try:
-            rows = {row["iptv_sname"]: row for row in wait(child, 3)}
+            rows = {row["iptv_sname"]: row for row in wait(child, expected_count)}
             assert not journal.exists()
             assert source.read_text() == target
             assert grid("mpegts/network")[0]["enabled"]
@@ -233,14 +256,24 @@ def run(binary, fault_library):
                 assert row["iptv_icon"].endswith("/updated.png")
                 assert float(row["channel_number"]) == position, row["channel_number"]
             assert rows["Gamma"]["iptv_epgid"] == "EPG3"
-            assert {(r["uuid"], r["multiplex_uuid"]) for r in grid("mpegts/service")} == {
-                (r["uuid"], r["multiplex_uuid"]) for r in services}
+            now_services = grid("mpegts/service")
+            preserved = {first[name]["uuid"] for name in ("Alpha", "Beta", "Gamma")}
+            assert {(r["uuid"], r["multiplex_uuid"]) for r in now_services
+                    if r["multiplex_uuid"] in preserved} == {
+                (r["uuid"], r["multiplex_uuid"]) for r in services if r["multiplex_uuid"] in preserved}
+            if structural:
+                assert "Delta" not in rows and rows["Epsilon"]["iptv_cuid"] == "15"
+                assert all(row["uuid"] != first["Delta"]["uuid"] for row in rows.values())
+                assert sum(r["multiplex_uuid"] == rows["Epsilon"]["uuid"] for r in now_services) == 1
+                attested = None
             assert {row["uuid"]: set(row["services"]) for row in grid("channel")} == channels
             assert stage(plan()["revision"])["status"] == "unchanged"
             assert not journal.exists()
             htsp_after = dict(htsp_before)
             htsp_after["Alpha renamed"] = htsp_after.pop("Alpha")
             assert htsp_channels() == htsp_after
+            if structural:
+                attested = {"add": ["14"], "remove": [rows["Epsilon"]["uuid"]]}
             reversed_stage = stage(plan(original)["revision"], original)
             assert reversed_stage.get("status") == "restart_required", reversed_stage
             print("restart_recovered_uuid_references_and_htsp", flush=True)
@@ -249,13 +282,16 @@ def run(binary, fault_library):
 
         child = launch()
         try:
-            rows = {row["iptv_sname"]: row for row in wait(child, 3)}
+            rows = {row["iptv_sname"]: row for row in wait(child, expected_count)}
             assert not journal.exists()
             assert source.read_text() == original
             assert grid("mpegts/network")[0]["enabled"]
-            for name in first:
+            for name in ("Alpha", "Beta", "Gamma"):
                 for key in ("uuid", "iptv_cuid", "iptv_url", "iptv_icon", "channel_number"):
                     assert rows[name][key] == first[name][key]
+            if structural:
+                assert "Epsilon" not in rows and rows["Delta"]["iptv_cuid"] == "14"
+                assert rows["Delta"]["uuid"] != first["Delta"]["uuid"]
             assert htsp_channels() == htsp_before
             print("reverse_recovered_original_identity", flush=True)
         finally:
@@ -266,5 +302,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("--fault-library", type=Path)
+    parser.add_argument("--structural", action="store_true")
     options = parser.parse_args()
-    run(options.binary.resolve(), options.fault_library)
+    run(options.binary.resolve(), options.fault_library, options.structural)

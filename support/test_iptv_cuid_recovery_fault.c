@@ -47,3 +47,16 @@ int renameat(int olddir, const char *old, int dir, const char *path)
   }
   return next(olddir, old, dir, path);
 }
+
+int unlinkat(int dir, const char *path, int flags)
+{
+  const char *mode = getenv("IPTV_REPLAY_FAULT");
+  int (*next)(int, const char *, int) = dlsym(RTLD_NEXT, "unlinkat");
+  if (mode && !strcmp(mode, "retire_kill") &&
+      strlen(path) == 32 && strspn(path, "0123456789abcdef") == 32) {
+    int rc = next(dir, path, flags);
+    if (!rc) kill(getpid(), SIGKILL);
+    return rc;
+  }
+  return next(dir, path, flags);
+}
