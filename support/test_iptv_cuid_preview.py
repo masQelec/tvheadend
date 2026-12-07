@@ -24,7 +24,7 @@ def playlist(entries):
     return "\n".join(lines) + "\n"
 
 
-def review(binary, port, before, expected_count, cases):
+def review(binary, port, before, expected_count, cases, *, check_timer=False):
     with tempfile.TemporaryDirectory() as work:
         root = Path(work)
         source = root / "playlist.m3u"
@@ -80,6 +80,28 @@ def review(binary, port, before, expected_count, cases):
                     assert outcome.get(key) == value, (label, key, outcome)
                 assert snapshot() == initial, (label, "preview changed persisted identities")
                 print(label, outcome)
+
+            if check_timer:
+                alpha = next(mux for mux, cuid, _ in initial["mpegts/mux"] if cuid == "101")
+                service = next(row["uuid"] for row in api("mpegts/service/grid", {"limit": 16})["entries"]
+                               if row["multiplex_uuid"] == alpha)
+                channel = api("channel/create", {"conf": json.dumps({
+                    "name": "Preview timer channel", "services": [service],
+                })})["uuid"]
+                start = int(time.time()) + 3600
+                timer = api("dvr/entry/create", {"conf": json.dumps({
+                    "enabled": True, "channel": channel, "start": start, "stop": start + 300,
+                    "title": {"eng": "Preview timer"}, "disp_title": "Preview timer",
+                })})["uuid"]
+                with_timer = snapshot()
+                outcome = api("mpegts/network/preview_playlist", {
+                    "uuid": NETWORK, "playlist": playlist([(102, "Beta", "EPG2", "b.ts")]),
+                })
+                assert outcome["pending_dvr_removals"] == 1, outcome
+                assert snapshot() == with_timer
+                assert any(row["uuid"] == timer for row in
+                           api("dvr/entry/grid_upcoming", {"limit": 16})["entries"])
+                print("pending_timer", outcome)
         finally:
             process.terminate()
             process.wait(timeout=15)
@@ -132,7 +154,7 @@ def main():
     review(binary, args.port, playlist(before), 3,
            [(label, playlist(items), checks) for label, items, checks in cases] +
            [("incomplete", playlist(before) + "#EXTINF:-1 CUID=999,Truncated\n",
-             {"reason": "invalid_playlist"})])
+             {"reason": "invalid_playlist"})], check_timer=True)
     if args.original and args.replacement:
         original = args.original.read_text(encoding="utf-8")
         replacement = args.replacement.read_text(encoding="utf-8")
