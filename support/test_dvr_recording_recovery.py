@@ -157,9 +157,33 @@ def run(binary, media):
                 id = handle["id"]
                 call("fileSeek", id=id, offset=boundary - 188)
                 assert call("fileRead", id=id, size=376)["data"] == cross
+                # EOF while active is temporary. Keep the handle and cursor
+                # open until the writer reaches the same byte position.
+                future = len(before) + second.stat().st_size + 188 * 4096
+                call("fileSeek", id=id, offset=future)
+                assert call("fileRead", id=id, size=188)["data"] == b""
+                wait_for(lambda: len(before) + second.stat().st_size >= future + 188)
+                assert len(call("fileRead", id=id, size=188)["data"]) == 188
                 size = second.stat().st_size
                 call("fileClose", id=id, playcount=0)
                 wait_for(lambda: second.stat().st_size > size)
+
+                def recording_descriptors():
+                    count = 0
+                    for fd in Path(f"/proc/{child.pid}/fd").iterdir():
+                        try:
+                            if fd.readlink() in (first, second):
+                                count += 1
+                        except FileNotFoundError:
+                            pass
+                    return count
+
+                assert recording_descriptors() == 1
+                for _ in range(5):
+                    handle = call("fileOpen", file=f"dvr/{numeric}")
+                    assert call("fileRead", id=handle["id"], size=188)["data"] == before[:188]
+                    call("fileClose", id=handle["id"], playcount=0)
+                    assert recording_descriptors() == 1
             assert read_http(uuid, (boundary - 188, boundary + 187)) == cross
 
             wait_for(lambda: int(time.time()) > now + 21, seconds=24)
