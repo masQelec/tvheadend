@@ -157,6 +157,12 @@ def run(binary, media):
                 id = handle["id"]
                 call("fileSeek", id=id, offset=boundary - 188)
                 assert call("fileRead", id=id, size=376)["data"] == cross
+                # The writer may have passed the last advertised size before
+                # a read crosses it. Return the bytes that now exist.
+                advertised = call("fileStat", id=id)["size"]
+                wait_for(lambda: len(before) + second.stat().st_size >= advertised + 188)
+                data = call("fileRead", id=id, offset=advertised - 188, size=376)["data"]
+                assert len(data) == 376, ("stale growing size", len(data))
                 # EOF while active is temporary. Keep the handle and cursor
                 # open until the writer reaches the same byte position.
                 future = len(before) + second.stat().st_size + 188 * 4096

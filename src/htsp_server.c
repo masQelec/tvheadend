@@ -3466,7 +3466,8 @@ htsp_method_file_read(htsp_connection_t *htsp, htsmsg_t *in)
 
   if (hf->hf_segments) {
     int64_t position = htsmsg_get_s64(in, "offset", &off) ? hf->hf_view.position : off;
-    if (hf->hf_live_uuid[0] && position >= hf->hf_view.size &&
+    if (hf->hf_live_uuid[0] && size && position >= 0 &&
+        (position >= hf->hf_view.size || size > hf->hf_view.size - position) &&
         htsp_refresh_growing_recording(htsp, hf, dvr_entry_find_by_id(hf->hf_de_id)))
       return htsp_error(htsp, N_("Recording segments unavailable"));
     dvr_segment_view_t view = hf->hf_view;
