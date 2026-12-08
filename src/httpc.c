@@ -1388,21 +1388,21 @@ http_client_redirected ( http_client_t *hc )
   location  = hc->hc_location;
   location2 = hc->hc_location = NULL;
 
-  if (location[0] == '\0' || location[0] == '/') {
-    size_t size2 = strlen(hc->hc_scheme) + 3 + strlen(hc->hc_host) +
-                   12 + strlen(location) + 1;
-    location2 = alloca(size2);
-    snprintf(location2, size2, "%s://%s:%i%s",
-        hc->hc_scheme, hc->hc_host, hc->hc_port, location);
+  if ((location[0] == '\0' || location[0] == '/') &&
+      asprintf(&location2, "%s://%s:%i%s", hc->hc_scheme, hc->hc_host,
+               hc->hc_port, location) < 0) {
+    free(location);
+    return -ENOMEM;
   }
 
   urlinit(&u);
-  if (urlparse(location2 ? location2 : location, &u)) {
+  r = urlparse(location2 ? location2 : location, &u);
+  free(location2);
+  free(location);
+  if (r) {
     tvherror(LS_HTTPC, "%04X: redirection - invalid URL", shortid(hc));
-    free(location);
     return -EIO;
   }
-  free(location);
 
   r = http_client_simple_reconnect(hc, &u, hc->hc_redirv);
 

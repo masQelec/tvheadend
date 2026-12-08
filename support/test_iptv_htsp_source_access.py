@@ -26,7 +26,7 @@ def check(binary, media, expected_error):
     encrypted = subprocess.check_output(
         ["openssl", "enc", "-aes-128-cbc", "-K", key.hex(), "-iv", iv.hex()], input=media)
     statuses = {"401": 401, "403": 403, "late": 403}
-    signature = "a" * 960
+    long_modes = tuple(f"long{n}" for n in (512, 1024, 2048, 4096))
 
     class Provider(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -37,6 +37,18 @@ def check(binary, media, expected_error):
         def do_GET(self):
             uri = urlsplit(self.path)
             mode, resource = uri.path.strip("/").split("/")
+            long = mode in long_modes
+            signature = "a" * (int(mode[4:]) + 1) if long else ""
+            signed = "?sig=" + signature if long else ""
+            if long and resource == "index.m3u8":
+                self.send_response(302)
+                self.send_header("Location", f"/{mode}/master.m3u8{signed}")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            if long and uri.query != "sig=" + signature:
+                self.send_error(403)
+                return
             if mode == "warm":
                 self.send_response(200)
                 self.send_header("Content-Type", "video/mp2t")
@@ -49,18 +61,18 @@ def check(binary, media, expected_error):
                             time.sleep(0.002)
                 except (BrokenPipeError, ConnectionResetError):
                     return
-            if resource == "index.m3u8":
+            if resource in ("index.m3u8", "master.m3u8"):
                 if mode in ("401", "403"):
                     self.send_error(statuses[mode])
                     return
-                body = b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=500000\nmedia.m3u8\n"
+                body = f"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=500000\nmedia.m3u8{signed}\n".encode()
             elif resource == "media.m3u8":
                 body = ("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n"
                         "#EXT-X-MEDIA-SEQUENCE:0\n")
-                if mode == "aes":
-                    body += f'#EXT-X-KEY:METHOD=AES-128,URI="key",IV=0x{iv.hex()}\n'
+                if mode == "aes" or long:
+                    body += f'#EXT-X-KEY:METHOD=AES-128,URI="key{signed}",IV=0x{iv.hex()}\n'
                 for segment in ("0.ts", "1.ts"):
-                    ref = f"/long/{segment}?sig={signature}" if mode == "long" else segment
+                    ref = f"/{mode}/{segment}{signed}" if long else segment
                     body += f"#EXTINF:2,\n{ref}\n"
                 body = (body + "#EXT-X-ENDLIST\n").encode()
             elif resource == "key":
@@ -69,12 +81,9 @@ def check(binary, media, expected_error):
                 time.sleep(2)
                 self.send_error(403)
                 return
-            elif mode == "long" and uri.query != "sig=" + signature:
-                self.send_error(403)
-                return
             else:
                 time.sleep(0.35)
-                body = encrypted if mode == "aes" else media
+                body = encrypted if mode == "aes" or long else media
             self.send_response(200)
             self.send_header("Content-Type", "application/vnd.apple.mpegurl"
                              if resource.endswith(".m3u8") else "application/octet-stream")
@@ -121,7 +130,7 @@ def check(binary, media, expected_error):
                 if method == "muxpkt":
                     assert event.get("payload")
                     packets += 1
-                if (mode in ("good", "aes", "long") and packets >= 20) or event.get("subscriptionError"):
+                if (mode in ("good", "aes", *long_modes) and packets >= 20) or event.get("subscriptionError"):
                     break
             send(method="unsubscribe", subscriptionId=1, seq=3)
             while recv(stream).get("seq") != 3:
@@ -166,7 +175,7 @@ def check(binary, media, expected_error):
             service, = services
             uuid = api("channel/create", conf=json.dumps({"services": [service["uuid"]]}))["uuid"]
             channel = htsmsg.uuid2int(uuid)
-            for mode in ("401", "403", "good", "aes", "late", "long"):
+            for mode in ("401", "403", "good", "aes", "late", *long_modes):
                 api("idnode/save", node=json.dumps(dict(uuid=service["multiplex_uuid"],
                     iptv_url=f"{endpoint}/{mode}/index.m3u8", use_libav=-1)))
                 with ThreadPoolExecutor() as pool:
@@ -174,12 +183,12 @@ def check(binary, media, expected_error):
                     events, packets = subscribe(channel, mode)
                     data = capture.result()
                 print(f"{mode}: {events}, {packets} HTSP packets, {len(data)} TS bytes", flush=True)
-                if mode in ("good", "aes", "late", "long"):
+                if mode in ("good", "aes", "late", *long_modes):
                     assert ("subscriptionStart", None) in events and packets and data
                     assert all(data[i] == 0x47 and not data[i+3] & 0xC0 for i in range(0, len(data), 188))
                 else:
                     assert not packets and not data and not any(e[0] == "subscriptionStart" for e in events)
-                if mode not in ("good", "aes", "long"):
+                if mode not in ("good", "aes", *long_modes):
                     method = "subscriptionStop" if mode == "late" else "subscriptionStatus"
                     assert (method, expected_error) in events, events
                 for _ in range(60):

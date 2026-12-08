@@ -30,6 +30,7 @@
 #endif
 
 #define HLS_SI_TBL_ANALYZE (4*188)
+#define HLS_PLAYLIST_BUFFER_LIMIT (4U * 1024U * 1024U)
 #define HLS_SEGMENT_BUFFER_LIMIT (32U * 1024U * 1024U)
 
 typedef struct http_priv {
@@ -427,6 +428,8 @@ iptv_http_data
   im = hp->im;
 
   if (hp->m3u_header) {
+    if (len > HLS_PLAYLIST_BUFFER_LIMIT - hp->m3u_sbuf.sb_ptr)
+      return -EOVERFLOW;
     sbuf_append(&hp->m3u_sbuf, buf, len);
     return 0;
   }

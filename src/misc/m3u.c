@@ -117,23 +117,31 @@ static const char *get_url
   if ((l = is_full_url(url)) == 0 || is_full_url(rel))
     return rel;
 
-  if (rel[0] == '/') {
-    p = strchr(url + l, '/');
+  const char *authority_end = url + l + strcspn(url + l, "/?#");
+  const char *path_end = authority_end + strcspn(authority_end, "?#");
+  int slash = 0;
+  if (rel[0] == '/' && rel[1] == '/') {
+    prefix = l - 2;
+  } else if (rel[0] == '/') {
+    prefix = authority_end - url;
+  } else if (rel[0] == '?') {
+    prefix = path_end - url;
   } else {
-    p = strrchr(url + l, '/');
-    if (p)
-      p++;
+    p = path_end;
+    while (p > authority_end && p[-1] != '/')
+      p--;
+    prefix = p - url;
+    slash = p == authority_end;
   }
-  if (!p)
-    return rel;
-  prefix = p - url;
   suffix = strlen(rel);
-  if (suffix >= SIZE_MAX - prefix)
+  if (suffix >= SIZE_MAX - prefix - slash)
     return NULL;
-  *resolved = malloc(prefix + suffix + 1);
+  *resolved = malloc(prefix + slash + suffix + 1);
   if (!*resolved)
     return NULL;
   memcpy(*resolved, url, prefix);
+  if (slash)
+    (*resolved)[prefix++] = '/';
   memcpy(*resolved + prefix, rel, suffix + 1);
   return *resolved;
 }

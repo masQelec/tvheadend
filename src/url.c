@@ -101,7 +101,8 @@ urlparse ( const char *str, url_t *url )
   UriParserStateA state;
   UriPathSegmentA *path;
   UriUriA uri;
-  char *s, buf[256];
+  char *s;
+  size_t pathlen = 0;
 
   if (str == NULL || url == NULL)
     return -1;
@@ -116,56 +117,48 @@ urlparse ( const char *str, url_t *url )
   }
   
   /* Store raw */
-  url->raw = strdup(str);
-
-  /* Copy */
-#define uri_copy(y, x)\
-  if (x.first) {\
-    size_t len = x.afterLast - x.first;\
-    y = strndup(x.first, len);\
-  }
-#define uri_copy_static(y, s, x)\
-  if (x.first) {\
-    size_t len = x.afterLast - x.first;\
-    if (len > sizeof(y) - 1) \
-    { y[0] = '\0'; s = strndup(x.first, len); } else \
-    { s = NULL; strlcpy(y, x.first, len + 1); }\
-  } else {\
-    s = NULL;\
-    y[0] = '\0';\
-  }
+  if (!(url->raw = strdup(str)))
+    goto fail;
+#define uri_copy(y, x) \
+  do { \
+    if ((x).first && !((y) = strndup((x).first, (x).afterLast - (x).first))) \
+      goto fail; \
+  } while (0)
   uri_copy(url->scheme, uri.scheme);
-  uri_copy(url->host,   uri.hostText);
-  uri_copy(url->user,   uri.userInfo);
-  uri_copy(url->query,  uri.query);
-  uri_copy(url->frag,   uri.fragment);
-  uri_copy_static(buf, s, uri.portText);
-  if (s) {
-    url->port = atoi(s);
-    free(s);
-  } else if (*buf)
-    url->port = atoi(buf);
-  else
-    url->port = 0;
-  path       = uri.pathHead;
-  while (path) {
-    uri_copy_static(buf, s, path->text);
-    if (url->path)
-      url->path = realloc(url->path, strlen(url->path) + strlen(s ?: buf) + 2);
-    else
-      url->path = calloc(1, strlen(s ?: buf) + 2);
-    strcat(url->path, "/");
-    strcat(url->path, s ?: buf);
-    path = path->next;
-    free(s);
+  uri_copy(url->host, uri.hostText);
+  uri_copy(url->user, uri.userInfo);
+  uri_copy(url->query, uri.query);
+  uri_copy(url->frag, uri.fragment);
+  s = NULL;
+  uri_copy(s, uri.portText);
+  url->port = s ? atoi(s) : 0;
+  free(s);
+#undef uri_copy
+  for (path = uri.pathHead; path; path = path->next) {
+    size_t len = path->text.afterLast - path->text.first;
+    if (len >= SIZE_MAX - pathlen - 1)
+      goto fail;
+    pathlen += len + 1;
   }
-  // TODO: query/fragment
+  if (pathlen) {
+    s = url->path = malloc(pathlen + 1);
+    if (!s)
+      goto fail;
+    for (path = uri.pathHead; path; path = path->next) {
+      size_t len = path->text.afterLast - path->text.first;
+      *s++ = '/';
+      memcpy(s, path->text.first, len);
+      s += len;
+    }
+    *s = 0;
+  }
 
   /* Split user/pass */
   if (url->user) {
     s = strstr(url->user, ":");
     if (s) {
-      url->pass = strdup(s + 1);
+      if (!(url->pass = strdup(s + 1)))
+        goto fail;
       *s = 0;
     }
   }
@@ -173,6 +166,10 @@ urlparse ( const char *str, url_t *url )
   /* Cleanup */
   uriFreeUriMembersA(&uri);
   return 0;
+fail:
+  uriFreeUriMembersA(&uri);
+  urlreset(url);
+  return -1;
 }
 
 void
