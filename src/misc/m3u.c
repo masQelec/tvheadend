@@ -91,9 +91,10 @@ static int is_full_url(const char *url)
  *
  */
 static const char *get_url
-  (char *buf, size_t buflen, const char *rel, const char *url)
+  (char **resolved, const char *rel, const char *url)
 {
-  char *url2, *p;
+  const char *p;
+  size_t prefix, suffix;
   int l;
 
   if (url == NULL)
@@ -116,20 +117,25 @@ static const char *get_url
   if ((l = is_full_url(url)) == 0 || is_full_url(rel))
     return rel;
 
-  url2 = tvh_strdupa(url);
   if (rel[0] == '/') {
-    p = strchr(url2 + l, '/');
-    if (p == NULL)
-      return rel;
-    *p = '\0';
+    p = strchr(url + l, '/');
   } else {
-    p = strrchr(url2 + l, '/');
-    if (p == NULL)
-      return rel;
-    *(p + 1) = '\0';
+    p = strrchr(url + l, '/');
+    if (p)
+      p++;
   }
-  snprintf(buf, buflen, "%s%s", url2, rel);
-  return buf;
+  if (!p)
+    return rel;
+  prefix = p - url;
+  suffix = strlen(rel);
+  if (suffix >= SIZE_MAX - prefix)
+    return NULL;
+  *resolved = malloc(prefix + suffix + 1);
+  if (!*resolved)
+    return NULL;
+  memcpy(*resolved, url, prefix);
+  memcpy(*resolved + prefix, rel, suffix + 1);
+  return *resolved;
 }
 
 /*
@@ -144,7 +150,6 @@ htsmsg_t *parse_m3u
   int delim, pending_extinf = 0, incomplete_extinf = 0;
   htsmsg_t *m = htsmsg_create_map();
   htsmsg_t *item = NULL, *l = NULL, *t, *key = NULL;
-  char buf[512];
 
   while (*data && *data <= ' ') data++;
   p = data;
@@ -272,6 +277,9 @@ multi:
     if (*p == '#')
       continue;
     if (*p && *p > ' ') {
+      char *resolved = NULL;
+      const char *uri;
+
       if (item == NULL)
         item = htsmsg_create_map();
       if (strncmp(p, "http://", 7) == 0 ||
@@ -296,7 +304,16 @@ multi:
           htsmsg_add_msg(item, "m3u-http-headers", t);
       }
 
-      htsmsg_add_str(item, "m3u-url", get_url(buf, sizeof(buf), p, url));
+      uri = get_url(&resolved, p, url);
+      if (!uri) {
+        htsmsg_destroy(item);
+        htsmsg_destroy(l);
+        htsmsg_destroy(key);
+        htsmsg_destroy(m);
+        return NULL;
+      }
+      htsmsg_add_str(item, "m3u-url", uri);
+      free(resolved);
       pending_extinf = 0;
     } else if (item) {
       htsmsg_destroy(item);

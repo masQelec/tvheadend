@@ -688,6 +688,8 @@ iptv_http_complete
     }
     m = parse_m3u((char *)hp->m3u_sbuf.sb_data, NULL, hp->host_url);
     sbuf_free(&hp->m3u_sbuf);
+    if (!m)
+      return -ENOMEM;
 url:
     url = iptv_http_get_url(hp, m);
     if (hp->hls_m3u == m)

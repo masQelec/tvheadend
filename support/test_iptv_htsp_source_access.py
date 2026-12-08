@@ -13,7 +13,7 @@ import tempfile
 import threading
 import time
 from urllib.error import HTTPError
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 from urllib.request import urlopen
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib/py"))
@@ -26,6 +26,7 @@ def check(binary, media, expected_error):
     encrypted = subprocess.check_output(
         ["openssl", "enc", "-aes-128-cbc", "-K", key.hex(), "-iv", iv.hex()], input=media)
     statuses = {"401": 401, "403": 403, "late": 403}
+    signature = "a" * 960
 
     class Provider(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -34,8 +35,8 @@ def check(binary, media, expected_error):
             pass
 
         def do_GET(self):
-            path = self.path
-            mode, resource = path.strip("/").split("/")
+            uri = urlsplit(self.path)
+            mode, resource = uri.path.strip("/").split("/")
             if mode == "warm":
                 self.send_response(200)
                 self.send_header("Content-Type", "video/mp2t")
@@ -58,11 +59,17 @@ def check(binary, media, expected_error):
                         "#EXT-X-MEDIA-SEQUENCE:0\n")
                 if mode == "aes":
                     body += f'#EXT-X-KEY:METHOD=AES-128,URI="key",IV=0x{iv.hex()}\n'
-                body = (body + "#EXTINF:2,\n0.ts\n#EXTINF:2,\n1.ts\n#EXT-X-ENDLIST\n").encode()
+                for segment in ("0.ts", "1.ts"):
+                    ref = f"/long/{segment}?sig={signature}" if mode == "long" else segment
+                    body += f"#EXTINF:2,\n{ref}\n"
+                body = (body + "#EXT-X-ENDLIST\n").encode()
             elif resource == "key":
                 body = key
             elif mode == "late" and resource == "1.ts":
                 time.sleep(2)
+                self.send_error(403)
+                return
+            elif mode == "long" and uri.query != "sig=" + signature:
                 self.send_error(403)
                 return
             else:
@@ -114,7 +121,7 @@ def check(binary, media, expected_error):
                 if method == "muxpkt":
                     assert event.get("payload")
                     packets += 1
-                if (mode in ("good", "aes") and packets >= 20) or event.get("subscriptionError"):
+                if (mode in ("good", "aes", "long") and packets >= 20) or event.get("subscriptionError"):
                     break
             send(method="unsubscribe", subscriptionId=1, seq=3)
             while recv(stream).get("seq") != 3:
@@ -159,7 +166,7 @@ def check(binary, media, expected_error):
             service, = services
             uuid = api("channel/create", conf=json.dumps({"services": [service["uuid"]]}))["uuid"]
             channel = htsmsg.uuid2int(uuid)
-            for mode in ("401", "403", "good", "aes", "late"):
+            for mode in ("401", "403", "good", "aes", "late", "long"):
                 api("idnode/save", node=json.dumps(dict(uuid=service["multiplex_uuid"],
                     iptv_url=f"{endpoint}/{mode}/index.m3u8", use_libav=-1)))
                 with ThreadPoolExecutor() as pool:
@@ -167,12 +174,12 @@ def check(binary, media, expected_error):
                     events, packets = subscribe(channel, mode)
                     data = capture.result()
                 print(f"{mode}: {events}, {packets} HTSP packets, {len(data)} TS bytes", flush=True)
-                if mode in ("good", "aes", "late"):
+                if mode in ("good", "aes", "late", "long"):
                     assert ("subscriptionStart", None) in events and packets and data
                     assert all(data[i] == 0x47 and not data[i+3] & 0xC0 for i in range(0, len(data), 188))
                 else:
                     assert not packets and not data and not any(e[0] == "subscriptionStart" for e in events)
-                if mode not in ("good", "aes"):
+                if mode not in ("good", "aes", "long"):
                     method = "subscriptionStop" if mode == "late" else "subscriptionStatus"
                     assert (method, expected_error) in events, events
                 for _ in range(60):
