@@ -299,6 +299,7 @@ enum streaming_message_type {
 #define SM_CODE_NO_ACCESS                 401
 #define SM_CODE_NO_INPUT                  402
 #define SM_CODE_NO_SPACE                  403
+#define SM_CODE_SOURCE_ACCESS             404
 
 /**
  * Signal

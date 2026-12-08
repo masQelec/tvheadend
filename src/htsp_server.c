@@ -4876,6 +4876,7 @@ _htsp_get_subscription_status(int smcode)
   case SM_CODE_INVALID_TARGET:
     return "invalidTarget";
   case SM_CODE_USER_ACCESS:
+  case SM_CODE_SOURCE_ACCESS:
     return "userAccess";
   case SM_CODE_USER_LIMIT:
     return "userLimit";

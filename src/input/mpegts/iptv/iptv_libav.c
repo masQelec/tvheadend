@@ -623,7 +623,7 @@ iptv_libav_read ( iptv_input_t *mi, iptv_mux_t *im )
   if (la->terminal_pending) {
     int reason = (la->terminal_error == AVERROR_HTTP_UNAUTHORIZED ||
                   la->terminal_error == AVERROR_HTTP_FORBIDDEN) ?
-                 SM_CODE_NO_ACCESS : SM_CODE_NO_INPUT;
+                 SM_CODE_SOURCE_ACCESS : SM_CODE_NO_INPUT;
     tvhinfo(LS_IPTV, "libav: terminal input event received: %s",
             av_err2str(la->terminal_error));
     /* Never report success to a scheduled DVR on premature EOF. */

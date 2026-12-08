@@ -509,6 +509,8 @@ streaming_code2txt(int code)
     return N_("No descrambler");
   case SM_CODE_NO_ACCESS:
     return N_("No access");
+  case SM_CODE_SOURCE_ACCESS:
+    return N_("Access denied by the streaming source");
   case SM_CODE_NO_INPUT:
     return N_("No input detected");
   case SM_CODE_NO_SPACE:

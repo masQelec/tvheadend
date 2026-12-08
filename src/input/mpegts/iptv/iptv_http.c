@@ -110,7 +110,7 @@ iptv_http_finished(http_client_t *hc, int result)
     tvhinfo(LS_IPTV, "HTTP input ended: status=%d result=%d",
             code, result);
     if (code == HTTP_STATUS_UNAUTHORIZED || code == HTTP_STATUS_FORBIDDEN)
-      iptv_input_terminal(hp->mi, hp->im, SM_CODE_NO_ACCESS);
+      iptv_input_terminal(hp->mi, hp->im, SM_CODE_SOURCE_ACCESS);
     else if (hp->finite_end || (code >= 400 && code < 500 &&
                                 code != 408 && code != 429))
       iptv_input_terminal(hp->mi, hp->im, SM_CODE_NO_INPUT);
