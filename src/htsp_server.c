@@ -3147,7 +3147,7 @@ htsp_open_recording_segments(htsp_connection_t *htsp, dvr_entry_t *de)
   char *path = NULL;
   htsmsg_t *rep;
   htsp_file_t *hf;
-  int fd = -1, rc, continuous = 1;
+  int fd = -1, rc, continuous = 1, interrupted = 0;
   idnode_uuid_as_str(&de->de_id, uuid);
   HTSMSG_FOREACH(field, de->de_files) count++;
   if (count < 2 || count > 128)
@@ -3162,6 +3162,8 @@ htsp_open_recording_segments(htsp_connection_t *htsp, dvr_entry_t *de)
     size_t len = name ? strlen(name) : 0;
     if (len < 3 || strcmp(name + len - 3, ".ts")) goto fail;
     if (htsmsg_get_u32_or_default(file, "g3bd_file_open", 0)) goto fail;
+    if (htsmsg_get_u32_or_default(file, "segment_interrupted", 0))
+      interrupted = 1;
     if (token || !strncmp(name, "/var/media/", 11))
       fd = dvr_open_recording_usb_file(name, token);
     else
@@ -3193,9 +3195,13 @@ htsp_open_recording_segments(htsp_connection_t *htsp, dvr_entry_t *de)
   }
   if (dvr_segment_view_init(&view, segments, i)) goto fail;
   tvh_mutex_unlock(&global_lock);
-  /* True uninterrupted rotations preserve the original stream bytes.
-   * Older/restarted recordings still need the validated full CC scan. */
-  if (continuous) {
+  /* A capture gap is a real discontinuity, so keep its original CC.
+   * Older files without interruption metadata retain their CC scan. */
+  if (interrupted) {
+    free(offsets);
+    offsets = NULL;
+    rc = 0;
+  } else if (continuous) {
     memset(offsets, 0, view.count * DVR_TS_PID_COUNT);
     rc = 0;
   } else {

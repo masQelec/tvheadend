@@ -175,9 +175,7 @@ def run(binary, media):
                 assert handle["size"] == len(body)
                 id = handle["id"]
                 data = call("fileRead", id=id, size=376, offset=boundary - 188)["data"]
-                assert len(data) == len(cross)
-                assert all(a == b or (n % 188 == 3 and a & 0xf0 == b & 0xf0)
-                           for n, (a, b) in enumerate(zip(data, cross)))
+                assert data == cross
                 assert not call("fileRead", id=id, size=188, offset=len(body))["data"]
                 call("fileClose", id=id, playcount=0)
             print("PASS DVR: SIGKILL, two segments, active STOP and seek, HTTP/HTSP after restart")
