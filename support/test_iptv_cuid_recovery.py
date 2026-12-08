@@ -75,7 +75,7 @@ def htsp_channels(playback=None, *, by_uuid=False, metadata=False):
                     for _ in range(500):
                         size, = struct.unpack(">I", stream.read(4))
                         status = decode(stream.read(size))
-                        assert not status.get("error"), status
+                        assert not status.get("error") and not status.get("subscriptionError"), status
                         if status.get("method") == "muxpkt":
                             verify()
                             break

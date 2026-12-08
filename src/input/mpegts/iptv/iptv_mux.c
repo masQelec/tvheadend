@@ -433,7 +433,13 @@ iptv_mux_create0 ( iptv_network_t *in, const char *uuid, htsmsg_t *conf )
   if (c) {
     HTSMSG_FOREACH(f, c) {
       if (!(e = htsmsg_field_get_map(f))) continue;
-      (void)iptv_service_create0(im, 0, 0, htsmsg_field_name(f), e);
+      ms = iptv_service_create0(im, 0, 0, htsmsg_field_name(f), e);
+      /* Older playlist transitions saved new services without a PMT. */
+      if (ms && in->mn_id.in_class == &iptv_auto_network_class &&
+          in->in_service_id && htsmsg_get_u32_or_default(e, "sid", 0) == in->in_service_id &&
+          ms->s_components.set_pmt_pid == 0 &&
+          htsmsg_is_empty(htsmsg_get_list(e, "stream")))
+        ms->s_components.set_pmt_pid = SERVICE_PMT_AUTO;
     }
   } else if (in->in_service_id) {
     conf = htsmsg_create_map();

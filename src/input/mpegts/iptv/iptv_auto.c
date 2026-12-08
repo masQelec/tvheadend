@@ -2652,6 +2652,7 @@ iptv_transition_new_mux(iptv_network_t *in, htsmsg_t *rows,
   service = htsmsg_add_msg(htsmsg_add_msg(conf, "services", htsmsg_create_map()),
                            service_id, htsmsg_create_map());
   htsmsg_add_u32(service, "sid", in->in_service_id);
+  htsmsg_add_u32(service, "pmt", SERVICE_PMT_AUTO);
   htsmsg_add_u32(service, "dvb_servicetype", 1);
   char *text = iptv_transition_group_text(entry->item);
   if (!text) return -1;
