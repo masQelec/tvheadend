@@ -2701,6 +2701,7 @@ page_dvrfile(http_connection_t *hc, const char *remain, void *opaque)
   dvr_segment_t segments[128];
   dvr_segment_view_t view;
   size_t count = 0, len;
+  int ts;
   dvr_entry_t *de;
   page_dvrfile_priv_t priv;
 
@@ -2728,8 +2729,8 @@ page_dvrfile(http_connection_t *hc, const char *remain, void *opaque)
 
   last = htsmsg_field_last(de->de_files);
   len = strlen(filename);
-  field = len >= 3 && !strcmp(filename + len - 3, ".ts")
-    ? HTSMSG_FIRST(de->de_files) : last;
+  ts = len >= 3 && !strcmp(filename + len - 3, ".ts");
+  field = ts ? HTSMSG_FIRST(de->de_files) : last;
   priv.fname = NULL;
   for (; field; field = HTSMSG_NEXT(field)) {
     file = htsmsg_field_get_map(field);
@@ -2742,10 +2743,17 @@ page_dvrfile(http_connection_t *hc, const char *remain, void *opaque)
       : tvh_open(filename, O_RDONLY | O_NOFOLLOW | O_NONBLOCK, 0);
     if (fd < 0 || fstat(fd, &st) || !S_ISREG(st.st_mode))
       goto unavailable;
-    if (st.st_size == 0 && field == last && dvr_recording_empty_tail_ok(de, file)) {
+    if (ts && (strlen(filename) < 3 || strcmp(filename + strlen(filename) - 3, ".ts")))
+      goto unavailable;
+    if (ts)
+      st.st_size = dvr_recording_ts_size(file, st.st_size);
+    if (ts && st.st_size % 188)
+      goto unavailable;
+    if (st.st_size == 0 && dvr_recording_empty_tail_ok(de, file) &&
+        (field == last || htsmsg_get_u32_or_default(file, "segment_interrupted", 0))) {
       close(fd);
       fd = -1;
-      break;
+      continue;
     }
     if (!priv.fname)
       priv.fname = tvh_strdupa(filename);

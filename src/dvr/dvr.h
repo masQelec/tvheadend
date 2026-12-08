@@ -558,6 +558,18 @@ dvr_recording_empty_tail_ok(const dvr_entry_t *de, htsmsg_t *file)
     (de->de_sched_state == DVR_RECORDING || de->de_last_error || de->de_input_gaps);
 }
 
+/* Only a growing or explicitly interrupted segment may have a short packet
+ * at EOF. The playback view leaves the physical file untouched. */
+static inline int64_t
+dvr_recording_ts_size(htsmsg_t *file, int64_t size)
+{
+  if (size % 188 &&
+      (htsmsg_get_u32_or_default(file, "g3bd_file_open", 0) ||
+       htsmsg_get_u32_or_default(file, "segment_interrupted", 0)))
+    size -= size % 188;
+  return size;
+}
+
 char *dvr_entry_get_retention_string ( dvr_entry_t *de );
 
 char *dvr_entry_get_removal_string ( dvr_entry_t *de );
