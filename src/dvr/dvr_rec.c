@@ -1472,24 +1472,39 @@ dvr_rec_usb_open_experimental(dvr_entry_t *de, const streaming_start_t *ss,
   size_t mlen;
   dvr_config_t *cfg = de->de_config;
 
-  detection = dvr_usb_storage_detect_identity(
-        mountpoint, sizeof(mountpoint),
-        &expected_mount_id);
-  if (detection <= 0) {
-    if (detection < 0)
-      tvhwarn(LS_DVR, "G3BD USB: detection failed; use configured storage");
-    return 0;
+  htsmsg_field_t *last = htsmsg_field_last(de->de_files);
+  htsmsg_t *previous = last ? htsmsg_field_get_map(last) : NULL;
+  const char *prior_path = previous ? htsmsg_get_str(previous, "filename") : NULL;
+  const char *prior_token = previous ? htsmsg_get_str(previous, "g3bd_usb_volume_id") : NULL;
+
+  if (prior_token || (prior_path && !strncmp(prior_path, "/var/media/", 11))) {
+    const char *end = prior_path && !strncmp(prior_path, "/var/media/", 11)
+      ? strchr(prior_path + 11, '/') : NULL;
+    if (!prior_token || !end || (size_t)(end - prior_path) >= sizeof(mountpoint))
+      return -EAGAIN;
+    memcpy(mountpoint, prior_path, end - prior_path);
+    mountpoint[end - prior_path] = 0;
+    if (dvr_usb_storage_check_mount_identity(mountpoint, &expected_mount_id) != 1)
+      return -EAGAIN;
+  } else {
+    detection = dvr_usb_storage_detect_identity(mountpoint, sizeof(mountpoint),
+                                                &expected_mount_id);
+    if (detection <= 0) {
+      if (detection < 0)
+        tvhwarn(LS_DVR, "G3BD USB: detection failed; use configured storage");
+      return 0;
+    }
   }
 
   if (!dvr_vfs_rec_start_check_path(cfg, mountpoint)) {
     tvhwarn(LS_DVR, "G3BD USB: space check failed at %s", mountpoint);
-    return 0;
+    return prior_token ? -EAGAIN : 0;
   }
 
   rootfd = dvr_usb_secure_open_root(mountpoint);
   if (rootfd < 0) {
     tvherror(LS_DVR, "G3BD USB: mount changed before secure open: %s", mountpoint);
-    return -1;
+    return prior_token ? -EAGAIN : -1;
   }
 
   if (!(dvr_usb_storage_check_mount_identity(
@@ -1499,11 +1514,14 @@ dvr_rec_usb_open_experimental(dvr_entry_t *de, const streaming_start_t *ss,
         dvr_usb_secure_root_is_current(rootfd, mountpoint))) {
     tvherror(LS_DVR, "G3BD USB: selected mount is no longer current");
     close(rootfd);
-    return -1;
+    return prior_token ? -EAGAIN : -1;
   }
 
   /* Marker is created on the USB only after verifying the mounted root. */
-  if (dvr_usb_secure_volume_token(rootfd, volume_token) != 0 ||
+  if ((prior_token
+       ? dvr_usb_secure_volume_token_read(rootfd, volume_token) ||
+         strcmp(prior_token, volume_token)
+       : dvr_usb_secure_volume_token(rootfd, volume_token)) ||
       !(dvr_usb_storage_check_mount_identity(
           mountpoint, &current_mount_id) == 1 &&
         current_mount_id == expected_mount_id &&
@@ -1511,7 +1529,7 @@ dvr_rec_usb_open_experimental(dvr_entry_t *de, const streaming_start_t *ss,
         dvr_usb_secure_root_is_current(rootfd, mountpoint))) {
     tvherror(LS_DVR, "G3BD USB: unable to verify persistent volume token");
     close(rootfd);
-    return -1;
+    return prior_token ? -EAGAIN : -1;
   }
 
   mlen = strlen(mountpoint);
@@ -1519,13 +1537,13 @@ dvr_rec_usb_open_experimental(dvr_entry_t *de, const streaming_start_t *ss,
     if (pvr_generate_filename(de, ss, mountpoint, 0, filename, size)) {
       tvherror(LS_DVR, "G3BD USB: filename generation failed");
       close(rootfd);
-      return -1;
+      return prior_token ? -EAGAIN : -1;
     }
     if (strncmp(filename, mountpoint, mlen) || filename[mlen] != '/' ||
         filename[mlen + 1] == '\0') {
       tvherror(LS_DVR, "G3BD USB: generated path outside mount");
       close(rootfd);
-      return -1;
+      return prior_token ? -EAGAIN : -1;
     }
     relative = filename + mlen + 1;
     fd = dvr_usb_secure_open_at(rootfd, relative,
@@ -1563,20 +1581,20 @@ dvr_rec_usb_open_experimental(dvr_entry_t *de, const streaming_start_t *ss,
       close(rootfd);
       errno = err;
       tvherror(LS_DVR, "G3BD USB: opened file not adopted by muxer");
-      return -1;
+      return prior_token ? -EAGAIN : -1;
     }
     if (errno != EEXIST) {
       err = errno;
       close(rootfd);
       errno = err;
       tvherror(LS_DVR, "G3BD USB: secure open failed: %s", strerror(err));
-      return -1;
+      return prior_token ? -EAGAIN : -1;
     }
     /* The name now exists; generate a different candidate next time. */
   }
   close(rootfd);
   tvherror(LS_DVR, "G3BD USB: exhausted unique recording names");
-  return -1;
+  return prior_token ? -EAGAIN : -1;
 }
 
 /**
@@ -1628,6 +1646,8 @@ dvr_rec_start(dvr_entry_t *de, const streaming_start_t *ss)
                                     generated_filename,
                                     sizeof(generated_filename),
                                     usb_volume_token);
+  if (i == -EAGAIN)
+    return i;
   if (i < 0) {
     dvr_rec_fatal_error(de, "Unable to open experimental USB recording");
     return -1;
@@ -1663,6 +1683,11 @@ dvr_rec_start(dvr_entry_t *de, const streaming_start_t *ss)
     htsmsg_t *file_map = last ? htsmsg_field_get_map(last) : NULL;
     if (file_map)
       htsmsg_add_str(file_map, "g3bd_usb_volume_id", usb_volume_token);
+  }
+  /* The first payload must never precede its durable file mapping. */
+  if (idnode_save_dvr_now(&de->de_id)) {
+    dvr_rec_fatal_error(de, "Unable to persist recording file mapping");
+    return -1;
   }
   dvr_vfs_refresh_entry(de);
 
@@ -2035,8 +2060,14 @@ dvr_thread_rec_start(dvr_entry_t **_de, streaming_start_t *ss,
   if (!*started) {
     if (!dvr_thread_global_lock(de, run))
       return 0;
-    dvr_rec_set_state(de, DVR_RS_WAIT_PROGRAM_START, 0);
     int code = dvr_rec_start(de, ss);
+    if (code == -EAGAIN) {
+      dvr_rec_set_state(de, DVR_RS_ERROR, SM_CODE_INVALID_TARGET);
+      dvr_thread_global_unlock(de);
+      return -EAGAIN;
+    }
+    if (code == 0)
+      dvr_rec_set_state(de, DVR_RS_WAIT_PROGRAM_START, 0);
     /* Persist entry so we save the filename details to avoid orphan
      * files if we crash before the programme completes recording.
      */
@@ -2196,6 +2227,7 @@ dvr_thread(void *aux)
   int64_t packets = 0, dts_offset = PTS_UNSET;
   dvr_input_gap_t input_gap = { 0 };
   int initial_gap_checked = 0;
+  int64_t storage_retry = 0;
   time_t now, real_start, start_time = 0, running_start = 0, running_stop = 0;
   char *postproc;
   char ubuf[UUID_HEX_SIZE];
@@ -2271,7 +2303,8 @@ dvr_thread(void *aux)
         rs = DVR_RS_EPG_WAIT;
       else if (pkt->pkt_commercial == COMMERCIAL_YES || epg_running == 2)
         rs = DVR_RS_COMMERCIAL;
-      dvr_rec_set_state(de, rs, 0);
+      if (!storage_retry)
+        dvr_rec_set_state(de, rs, 0);
 
       if ((rs == DVR_RS_COMMERCIAL && comm_skip) || !epg_running) {
         if (gclk() >= real_start)
@@ -2299,7 +2332,15 @@ dvr_thread(void *aux)
         break;
 
       if (muxing == 0) {
-        if (!dvr_thread_rec_start(&de, ss, &run, &started, &dts_offset, postproc))
+        if (storage_retry && mclk() < storage_retry)
+          break;
+        int ready = dvr_thread_rec_start(&de, ss, &run, &started, &dts_offset, postproc);
+        if (ready == -EAGAIN) {
+          storage_retry = mclk() + sec2mono(1);
+          streaming_queue_clear(&backlog);
+          break;
+        }
+        if (!ready)
         {
           tvherror(LS_DVR, "Recording thread failed to start. (SMT_PACKET)");
           run = 0;
@@ -2308,6 +2349,7 @@ dvr_thread(void *aux)
         tvhtrace(LS_DVR, "%s - muxing activated", idnode_uuid_as_str(&de->de_id, ubuf));
       }
 
+      storage_retry = 0;
       muxing = 1;
       while ((sm2 = TAILQ_FIRST(&backlog)) != NULL) {
         TAILQ_REMOVE(&backlog, sm2, sm_link);
@@ -2352,7 +2394,8 @@ dvr_thread(void *aux)
         rs = DVR_RS_EPG_WAIT;
       else if (epg_running == 2)
         rs = DVR_RS_COMMERCIAL;
-      dvr_rec_set_state(de, rs, 0);
+      if (!storage_retry)
+        dvr_rec_set_state(de, rs, 0);
 
       if (ss == NULL)
         break;
@@ -2377,7 +2420,15 @@ dvr_thread(void *aux)
       }
 
       if (muxing == 0) {
-        if (!dvr_thread_rec_start(&de, ss, &run, &started, &dts_offset, postproc))
+        if (storage_retry && mclk() < storage_retry)
+          break;
+        int ready = dvr_thread_rec_start(&de, ss, &run, &started, &dts_offset, postproc);
+        if (ready == -EAGAIN) {
+          storage_retry = mclk() + sec2mono(1);
+          streaming_queue_clear(&backlog);
+          break;
+        }
+        if (!ready)
         {
           tvherror(LS_DVR, "Recording thread failed to start. (SMT_MPEGTS)");
           run = 0;
@@ -2386,19 +2437,36 @@ dvr_thread(void *aux)
         tvhtrace(LS_DVR, "%s - muxing activated", idnode_uuid_as_str(&de->de_id, ubuf));
       }
 
+      storage_retry = 0;
       muxing = 1;
+      int write_error = 0;
       while ((sm2 = TAILQ_FIRST(&backlog)) != NULL) {
         TAILQ_REMOVE(&backlog, sm2, sm_link);
         dvr_thread_mpegts_stats(de, sm2->sm_data);
-        muxer_write_pkt(prch->prch_muxer, sm2->sm_type, sm2->sm_data);
+        write_error = muxer_write_pkt(prch->prch_muxer, sm2->sm_type, sm2->sm_data);
         sm2->sm_data = NULL;
         streaming_msg_free(sm2);
+        if (write_error) break;
       }
       dvr_input_gap_check(de, &input_gap, 1, running_disabled, comm_skip,
                             real_start, &initial_gap_checked);
       dvr_thread_mpegts_stats(de, sm->sm_data);
-      muxer_write_pkt(prch->prch_muxer, sm->sm_type, sm->sm_data);
-      sm->sm_data = NULL;
+      if (!write_error) {
+        write_error = muxer_write_pkt(prch->prch_muxer, sm->sm_type, sm->sm_data);
+        sm->sm_data = NULL;
+      }
+      if (write_error && prch->prch_muxer->m_rotate_fd) {
+        streaming_queue_clear(&backlog);
+        if (dvr_thread_global_lock(de, &run)) {
+          if (de->de_input_gaps < UINT32_MAX)
+            de->de_input_gaps++;
+          dvr_thread_epilog(de, NULL);
+          dvr_thread_global_unlock(de);
+          started = muxing = 0;
+          storage_retry = mclk() + sec2mono(1);
+        }
+        break;
+      }
       dvr_notify(de);
       packets++;
       break;
@@ -2574,7 +2642,7 @@ dvr_thread_epilog(dvr_entry_t *de, const char *dvr_postproc)
 
   lock_assert(&global_lock);
 
-  if (prch == NULL)
+  if (prch == NULL || prch->prch_muxer == NULL)
     return;
 
   /*
@@ -2596,6 +2664,11 @@ dvr_thread_epilog(dvr_entry_t *de, const char *dvr_postproc)
                "G3BD: recording write/finalize failure: "
                "close_rc=%d muxer_errors=%d",
                close_rc, write_errors);
+
+      f = htsmsg_field_last(de->de_files);
+      e = f ? htsmsg_field_get_map(f) : NULL;
+      if (e)
+        htsmsg_set_u32(e, "segment_interrupted", 1);
 
       /* Preserve an earlier, more specific streaming error. */
       if (de->de_last_error == SM_CODE_OK)

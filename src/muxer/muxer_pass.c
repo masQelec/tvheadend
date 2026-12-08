@@ -30,6 +30,8 @@
 #include "muxer_pass.h"
 #include "spawn.h"
 #include "dvr/dvr_fat32.h"
+#include "dvr/dvr_usb_storage.h"
+#include "dvr/dvr_usb_secure_open.h"
 
 #define PASS_PID_COUNT 8192
 #define PASS_START_LIMIT (188 * 12000)
@@ -45,6 +47,7 @@ typedef struct pass_muxer {
   off_t pm_off;
   uint64_t pm_rotation_limit;
   int pm_rotation_checked;
+  int64_t pm_mount_check;
   int   pm_fd;
   int   pm_ofd;
   int   pm_seekable;
@@ -1248,6 +1251,21 @@ pass_muxer_write(muxer_t *m, const void *data, size_t size)
     pass_muxer_write_chunk(m, data, size);
     return;
   }
+  if (!pm->pm_error && mclk() >= pm->pm_mount_check) {
+    const char *path = pm->pm_filename;
+    const char *end = path && !strncmp(path, "/var/media/", 11)
+      ? strchr(path + 11, '/') : NULL;
+    unsigned long id;
+    char mount[PATH_MAX];
+    if (!end || (size_t)(end - path) >= sizeof(mount))
+      goto disconnected;
+    memcpy(mount, path, end - path);
+    mount[end - path] = 0;
+    if (dvr_usb_storage_check_mount_identity(mount, &id) != 1 ||
+        !dvr_usb_secure_root_matches_id(pm->pm_fd, id))
+      goto disconnected;
+    pm->pm_mount_check = mclk() + sec2mono(1);
+  }
   if (!pm->pm_rotation_checked) {
     if (dvr_fat32_limit_fd(pm->pm_fd, &pm->pm_rotation_limit))
       goto fail;
@@ -1276,6 +1294,11 @@ pass_muxer_write(muxer_t *m, const void *data, size_t size)
     bytes += chunk;
     size -= chunk;
   }
+  return;
+disconnected:
+  pm->pm_error = ENODEV;
+  m->m_errors++;
+  tvhwarn(LS_PASS, "Recording USB mount is no longer available");
   return;
 fail:
   pm->pm_error = errno ? errno : EIO;

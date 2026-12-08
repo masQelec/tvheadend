@@ -3633,6 +3633,8 @@ dvr_entry_class_save(idnode_t *self, char *filename, size_t fsize)
             htsmsg_add_str(c, "g3bd_usb_volume_id", usb_token);
           if (htsmsg_get_u32_or_default(e, "g3bd_file_open", 0) == 1)
             htsmsg_add_u32(c, "g3bd_file_open", 1);
+          if (htsmsg_get_u32_or_default(e, "segment_interrupted", 0) == 1)
+            htsmsg_add_u32(c, "segment_interrupted", 1);
           if (htsmsg_get_u32_or_default(e, "segment_continuous",
               htsmsg_get_u32_or_default(e, "r21_continuous", 0)) == 1)
             htsmsg_add_u32(c, "segment_continuous", 1);
@@ -5917,6 +5919,7 @@ dvr_entry_recover_open_files(dvr_entry_t *de)
     if (!m || htsmsg_get_u32_or_default(m, "g3bd_file_open", 0) != 1)
       continue;
     htsmsg_delete_field(m, "g3bd_file_open");
+    htsmsg_set_u32(m, "segment_interrupted", 1);
     interrupted = 1;
   }
   if (interrupted) {
