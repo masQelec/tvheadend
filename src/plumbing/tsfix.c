@@ -48,6 +48,7 @@ typedef struct tfstream {
   int64_t tfs_last_dts_in;
 
   int tfs_seen;
+  int tfs_wait_keyframe;
 
   struct tfstream *tfs_parent;
 
@@ -66,6 +67,9 @@ typedef struct tsfix {
   int tf_hasvideo;
   int tf_wait_for_video;
   int64_t tf_tsref;
+  int64_t tf_last_pcr;
+  int64_t tf_last_ts;
+  int64_t tf_epoch_offset;
   int64_t tf_start_time;
   int64_t dts_offset;
   int dts_offset_apply;
@@ -176,6 +180,9 @@ tsfix_start(tsfix_t *tf, streaming_start_t *ss)
   TAILQ_INIT(&tf->tf_backlog);
 
   tf->tf_tsref = PTS_UNSET;
+  tf->tf_last_pcr = PTS_UNSET;
+  tf->tf_last_ts = PTS_UNSET;
+  tf->tf_epoch_offset = 0;
   tf->tf_hasvideo = hasvideo;
   tf->tf_wait_for_video = vwait;
 }
@@ -242,6 +249,11 @@ normalize_ts(tsfix_t *tf, tfstream_t *tfs, th_pkt_t *pkt, int backlog)
   else
     dts = pts_diff(ref, pkt->pkt_dts);
 
+  if (dts == PTS_UNSET) {
+    tsfix_packet_drop(tfs, pkt, "before timestamp reference");
+    return;
+  }
+
   if (tfs->tfs_last_dts_norm == PTS_UNSET) {
     if (dts < 0 || pkt->pkt_err) {
       /* Early packet with negative time stamp, drop those */
@@ -289,6 +301,7 @@ normalize_ts(tsfix_t *tf, tfstream_t *tfs, th_pkt_t *pkt, int backlog)
 
   dts += tfs->tfs_dts_epoch;
   tfs->tfs_last_dts_norm = dts;
+  dts += tf->tf_epoch_offset;
 
   if(pkt->pkt_pts != PTS_UNSET) {
     /* Compute delta between PTS and DTS (and watch out for 33 bit wrap) */
@@ -309,6 +322,10 @@ normalize_ts(tsfix_t *tf, tfstream_t *tfs, th_pkt_t *pkt, int backlog)
     tsfix_packet_drop(tfs, pkt, "negative2/error");
     return;
   }
+
+  if (!pkt->pkt_err && pktbuf_len(pkt->pkt_payload) &&
+      (tfs->tfs_video || tfs->tfs_audio))
+    tf->tf_last_ts = MAX(tf->tf_last_ts, MAX(pkt->pkt_dts, pkt->pkt_pts));
 
 deliver:
   if (tvhtrace_enabled()) {
@@ -546,6 +563,52 @@ compute_pts(tsfix_t *tf, tfstream_t *tfs, th_pkt_t *pkt)
  *
  */
 static void
+tsfix_check_clock(tsfix_t *tf, tfstream_t *tfs, const th_pkt_t *pkt)
+{
+  const int64_t jump = 10 * 90000;
+  int64_t stride;
+  tfstream_t *stream;
+
+  if (tf->dts_offset_apply || pkt->pkt_err || !pktbuf_len(pkt->pkt_payload) ||
+      pkt->pkt_dts == PTS_UNSET || pkt->pkt_pcr == PTS_UNSET ||
+      (!tfs->tfs_video && !tfs->tfs_audio))
+    return;
+
+  if (tf->tf_last_pcr == PTS_UNSET) {
+    tf->tf_last_pcr = pkt->pkt_pcr;
+    return;
+  }
+
+  stride = pts_diff(tf->tf_last_pcr, pkt->pkt_pcr);
+  if (stride != PTS_UNSET && stride < jump) {
+    tf->tf_last_pcr = pkt->pkt_pcr;
+    return;
+  }
+
+  if (tf->tf_last_ts == PTS_UNSET || tfs->tfs_last_dts_in == PTS_UNSET ||
+      tsfix_ts_diff(tf->tf_last_pcr, pkt->pkt_pcr) < jump ||
+      tsfix_ts_diff(tfs->tfs_last_dts_in, pkt->pkt_dts) < jump)
+    return;
+
+  tvhdebug(LS_TSFIX, "rebase timestamp reference, PCR %"PRId64" to %"PRId64,
+           tf->tf_last_pcr, pkt->pkt_pcr);
+  tf->tf_last_pcr = pkt->pkt_pcr;
+  /* The parser permits DTS to precede PCR by up to 30000 ticks. */
+  tf->tf_tsref = (pkt->pkt_pcr - 30000) & PTS_MASK;
+  tf->tf_epoch_offset = tf->tf_last_ts + 1;
+  pktref_clear_queue(&tf->tf_ptsq);
+  pktref_clear_queue(&tf->tf_backlog);
+  LIST_FOREACH(stream, &tf->tf_streams, tfs_link) {
+    stream->tfs_local_ref = tf->tf_tsref;
+    stream->tfs_last_dts_norm = PTS_UNSET;
+    stream->tfs_last_dts_in = PTS_UNSET;
+    stream->tfs_dts_epoch = 0;
+    stream->tfs_bad_dts = 0;
+    stream->tfs_wait_keyframe = stream->tfs_video;
+  }
+}
+
+static void
 tsfix_input_packet(tsfix_t *tf, streaming_message_t *sm)
 {
   th_pkt_t *pkt;
@@ -560,6 +623,16 @@ tsfix_input_packet(tsfix_t *tf, streaming_message_t *sm)
   if (tfs == NULL || mclk() < tf->tf_start_time) {
     tsfix_packet_drop(tfs, pkt, "start time");
     return;
+  }
+
+  tsfix_check_clock(tf, tfs, pkt);
+  if (tfs->tfs_wait_keyframe) {
+    if (pkt->pkt_err || pkt->pkt_dts == PTS_UNSET ||
+        pkt->v.pkt_frametype != PKT_I_FRAME) {
+      tsfix_packet_drop(tfs, pkt, "epoch keyframe");
+      return;
+    }
+    tfs->tfs_wait_keyframe = 0;
   }
 
   if (tf->tf_tsref == PTS_UNSET && pkt->pkt_dts != PTS_UNSET &&
@@ -619,7 +692,8 @@ tsfix_input_packet(tsfix_t *tf, streaming_message_t *sm)
   if (tfs->tfs_parent)
     pkt->pkt_dts = pkt->pkt_pts = tfs->tfs_parent->tfs_last_dts_in;
 
-  tfs->tfs_last_dts_in = pkt->pkt_dts;
+  if (pkt->pkt_dts != PTS_UNSET)
+    tfs->tfs_last_dts_in = pkt->pkt_dts;
 
   compute_pts(tf, tfs, pkt);
 }
