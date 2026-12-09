@@ -32,10 +32,14 @@
 #include "dvr/dvr_fat32.h"
 #include "dvr/dvr_usb_storage.h"
 #include "dvr/dvr_usb_secure_open.h"
+#include "parsers/parsers.h"
 
 #define PASS_PID_COUNT 8192
 #define PASS_START_LIMIT (188 * 12000)
 #define PASS_START_SECONDS 10
+#define PASS_CLOCK_JUMP (10 * 90000)
+#define PASS_CLOCK_PES_WINDOW (6 * 90000)
+#define PASS_CLOCK_LOOKAHEAD (188 * 256)
 /* Keep the search candidate small; grow only the loss-preserving backup.
  * Round down to a whole transport packet. */
 #define PASS_START_BACKUP_MAX ((16U * 1024U * 1024U / 188U) * 188U)
@@ -65,6 +69,12 @@ typedef struct pass_muxer {
   uint8_t           *pm_pid_buf;
   size_t             pm_pid_buf_size;
   uint8_t            pm_pid_active;
+  int                pm_clock_enabled;
+  int                pm_clock_pid;
+  int64_t            pm_clock_pcr;
+  int64_t            pm_clock_offset;
+  int64_t            pm_clock_lead;
+  sbuf_t             pm_clock_buffer;
 
   /* Bounded, file-local IPTV video startup gate. */
   int pm_start_wait;
@@ -885,6 +895,9 @@ pass_muxer_write_ts_bytes(muxer_t *m, const uint8_t *src, size_t write_len);
 static void
 pass_muxer_write_ts(muxer_t *m, const uint8_t *p, size_t left);
 
+static void
+pass_muxer_clock_flush(pass_muxer_t *pm);
+
 static int
 pass_muxer_reconfigure(muxer_t* m, const struct streaming_start *ss)
 {
@@ -916,6 +929,8 @@ pass_muxer_reconfigure(muxer_t* m, const struct streaming_start *ss)
             pm->pm_start_backup_len);
     pass_muxer_start_finish(pm, 0, "reconfigure");
   }
+  pass_muxer_clock_flush(pm);
+  pm->pm_clock_pid = ss->ss_pcr_pid;
 
   if (pm->pm_start_wait && !keep_start) {
     memset(pm->pm_start_audio, 0, sizeof(pm->pm_start_audio));
@@ -1019,6 +1034,10 @@ pass_muxer_init(muxer_t* m, struct streaming_start *ss, const char *name)
 {
   pass_muxer_t *pm = (pass_muxer_t *)m;
   int i, videos = 0, supported = 0;
+
+  pm->pm_clock_enabled = pm->pm_seekable && m->m_config.m_type == MC_PASS &&
+    pm->pm_spawn_pid <= 0 && ss->ss_si.si_network_type &&
+    !strcmp(ss->ss_si.si_network_type, "IPTV");
 
   /* Restrict to ordinary file recordings with a rewritten programme
    * map and exactly one supported video stream. Raw muxes and live
@@ -1388,7 +1407,7 @@ pass_muxer_process_payload(pass_muxer_t *pm, const uint8_t *src, size_t offset,
 }
 
 static void
-pass_muxer_write_ts_bytes(muxer_t *m, const uint8_t *src, size_t write_len)
+pass_muxer_write_ts_output(muxer_t *m, const uint8_t *src, size_t write_len)
 {
   pass_muxer_t *pm = (pass_muxer_t*)m;
   int len;
@@ -1428,6 +1447,224 @@ pass_muxer_write_ts_bytes(muxer_t *m, const uint8_t *src, size_t write_len)
 
   if (write_len)
     pass_muxer_write(m, pkt, write_len);
+}
+
+static int64_t
+pass_clock_delta(int64_t from, int64_t to)
+{
+  int64_t delta = (to - from) & PTS_MASK;
+  return delta > PTS_MASK / 2 ? delta - (PTS_MASK + 1) : delta;
+}
+
+static int64_t
+pass_clock_pcr(const pass_muxer_t *pm, const uint8_t *p)
+{
+  if (((p[1] & 0x1f) << 8 | p[2]) != pm->pm_clock_pid ||
+      (p[1] & 0x80) || !(p[3] & 0x20) || p[4] < 7 ||
+      p[4] > 183 || !(p[5] & 0x10))
+    return PTS_UNSET;
+  return ((int64_t)p[6] << 25) | ((int64_t)p[7] << 17) |
+         ((int64_t)p[8] << 9) | ((int64_t)p[9] << 1) | (p[10] >> 7);
+}
+
+static void
+pass_clock_advance(pass_muxer_t *pm, int64_t pcr)
+{
+  if (pm->pm_clock_pcr != PTS_UNSET) {
+    int64_t delta = pass_clock_delta(pm->pm_clock_pcr, pcr);
+    if (llabs(delta) >= PASS_CLOCK_JUMP) {
+      /* Keep the new clock beyond the presentation times already written. */
+      pm->pm_clock_offset = (pm->pm_clock_offset + pm->pm_clock_lead +
+                             30001 - delta) & PTS_MASK;
+      pm->pm_clock_lead = 0;
+      tvhdebug(LS_PASS, "%s: rebase recording PCR %"PRId64" to %"PRId64,
+               pm->pm_filename, pm->pm_clock_pcr, pcr);
+    } else {
+      pm->pm_clock_lead = MAX(0, pm->pm_clock_lead - delta);
+    }
+  }
+  pm->pm_clock_pcr = pcr;
+}
+
+/* Gather the timestamp fields of a PES, which may span TS packets. */
+static int
+pass_clock_pes(uint8_t *p, size_t len, uint8_t **where, uint8_t *header)
+{
+  uint8_t *end = p + MIN(len, PASS_CLOCK_LOOKAHEAD);
+  int pid = ((p[1] & 0x1f) << 8) | p[2];
+  int cc = p[3] & 15;
+  int needed = 9, got = 0, offset;
+
+  if (!(p[1] & 0x40) || !(p[3] & 0x10) ||
+      ((p[3] & 0x20) && p[4] >= 183))
+    return 0;
+  for (; p < end; p += 188) {
+    if ((((p[1] & 0x1f) << 8) | p[2]) != pid)
+      continue;
+    if (!(p[3] & 0x10))
+      continue;
+    if ((p[1] & 0x80) || (p[3] & 0xc0) ||
+        (p[3] & 15) != cc || (got && (p[1] & 0x40)))
+      return 0;
+    cc = (cc + 1) & 15;
+    offset = (p[3] & 0x20) ? 5 + p[4] : 4;
+    for (; offset < 188; offset++) {
+      where[got] = p + offset;
+      header[got++] = p[offset];
+      if (got == 9) {
+        if (header[0] || header[1] || header[2] != 1 ||
+            (header[6] & 0xc0) != 0x80 || !(header[7] & 0x80))
+          return 0;
+        needed = (header[7] & 0x40) ? 19 : 14;
+        if (header[8] < needed - 9)
+          return 0;
+      }
+      if (got == needed) {
+        if ((header[9] & 0xf1) != (needed == 19 ? 0x31 : 0x21) ||
+            !(header[11] & header[13] & 1) ||
+            (needed == 19 && ((header[14] & 0xf1) != 0x11 ||
+                             !(header[16] & header[18] & 1))))
+          return 0;
+        return needed;
+      }
+    }
+  }
+  return len < PASS_CLOCK_LOOKAHEAD ? -1 : 0;
+}
+
+static void
+pass_clock_set_pts(uint8_t **where, int64_t ts)
+{
+  *where[0] = (*where[0] & 0xf1) | ((ts >> 29) & 0x0e);
+  *where[1] = ts >> 22;
+  *where[2] = ((ts >> 14) & 0xfe) | 1;
+  *where[3] = ts >> 7;
+  *where[4] = ((ts << 1) & 0xfe) | 1;
+}
+
+static int
+pass_clock_confirm(const pass_muxer_t *pm, uint8_t *p, size_t len,
+                   int64_t pcr, int64_t dts)
+{
+  uint8_t *where[19], header[19];
+  size_t i;
+  int pes;
+
+  if (dts != PTS_UNSET) {
+    if (llabs(pass_clock_delta(pcr, dts)) < PASS_CLOCK_PES_WINDOW)
+      return 1;
+    if (llabs(pass_clock_delta(pm->pm_clock_pcr, dts)) < PASS_CLOCK_PES_WINDOW)
+      return 0;
+  }
+
+  for (i = 188; i < len && i < PASS_CLOCK_LOOKAHEAD; i += 188) {
+    pes = pass_clock_pes(p + i, len - i, where, header);
+    if (pes <= 0)
+      continue;
+    dts = getpts(header + (pes == 19 ? 14 : 9));
+    if (llabs(pass_clock_delta(pcr, dts)) < PASS_CLOCK_PES_WINDOW)
+      return 1;
+    if (llabs(pass_clock_delta(pm->pm_clock_pcr, dts)) < PASS_CLOCK_PES_WINDOW)
+      return 0;
+  }
+  return len < PASS_CLOCK_LOOKAHEAD ? -1 : 0;
+}
+
+static size_t
+pass_muxer_retime(pass_muxer_t *pm, int flush)
+{
+  uint8_t *start = pm->pm_clock_buffer.sb_data;
+  size_t len = pm->pm_clock_buffer.sb_ptr, i, j;
+  int64_t pcr, next, pts, lead;
+  uint8_t *where[19], header[19];
+  int pes, confirmed;
+
+  for (i = 0; i < len; i += 188) {
+    uint8_t *p = start + i;
+    int64_t dts = PTS_UNSET;
+    pcr = pass_clock_pcr(pm, p);
+    pes = pass_clock_pes(p, len - i, where, header);
+    if (pes < 0 && !flush)
+      break;
+
+    if (pes > 0) {
+      dts = getpts(header + (pes == 19 ? 14 : 9));
+      /* Audio PES may precede the first PCR of a new epoch. */
+      if (pcr == PTS_UNSET && pm->pm_clock_pcr != PTS_UNSET &&
+          llabs(pass_clock_delta(pm->pm_clock_pcr, dts)) >= PASS_CLOCK_JUMP) {
+        next = PTS_UNSET;
+        for (j = i + 188; j < len && j - i < PASS_CLOCK_LOOKAHEAD; j += 188) {
+          next = pass_clock_pcr(pm, start + j);
+          if (next != PTS_UNSET)
+            break;
+        }
+        if (next == PTS_UNSET && !flush && len - i < PASS_CLOCK_LOOKAHEAD)
+          break;
+        if (next != PTS_UNSET &&
+            llabs(pass_clock_delta(next, dts)) < PASS_CLOCK_PES_WINDOW)
+          pass_clock_advance(pm, next);
+      }
+    }
+
+    if (pcr != PTS_UNSET) {
+      confirmed = 1;
+      if (pm->pm_clock_pcr != PTS_UNSET &&
+          llabs(pass_clock_delta(pm->pm_clock_pcr, pcr)) >= PASS_CLOCK_JUMP)
+        confirmed = pass_clock_confirm(pm, p, len - i, pcr, dts);
+      if (confirmed < 0 && !flush)
+        break;
+      if (confirmed > 0)
+        pass_clock_advance(pm, pcr);
+      pcr = (pcr + pm->pm_clock_offset) & PTS_MASK;
+      p[6] = pcr >> 25;
+      p[7] = pcr >> 17;
+      p[8] = pcr >> 9;
+      p[9] = pcr >> 1;
+      p[10] = (p[10] & 0x7f) | ((pcr & 1) << 7);
+    }
+
+    if (pes > 0) {
+      pts = getpts(header + 9);
+      if (pm->pm_clock_pcr != PTS_UNSET) {
+        lead = pass_clock_delta(pm->pm_clock_pcr, pts);
+        if (lead < PASS_CLOCK_JUMP)
+          pm->pm_clock_lead = MAX(pm->pm_clock_lead, lead);
+      }
+      if (pm->pm_clock_offset) {
+        pass_clock_set_pts(where + 9, (pts + pm->pm_clock_offset) & PTS_MASK);
+        if (pes == 19)
+          pass_clock_set_pts(where + 14, (dts + pm->pm_clock_offset) & PTS_MASK);
+      }
+    }
+  }
+  return i;
+}
+
+static void
+pass_muxer_clock_flush(pass_muxer_t *pm)
+{
+  if (pm->pm_clock_buffer.sb_ptr) {
+    size_t bytes = pass_muxer_retime(pm, 1);
+    pass_muxer_write_ts_output((muxer_t *)pm, pm->pm_clock_buffer.sb_data, bytes);
+    sbuf_cut(&pm->pm_clock_buffer, bytes);
+  }
+}
+
+static void
+pass_muxer_write_ts_bytes(muxer_t *m, const uint8_t *src, size_t write_len)
+{
+  pass_muxer_t *pm = (pass_muxer_t *)m;
+  if (!pm->pm_clock_enabled) {
+    pass_muxer_write_ts_output(m, src, write_len);
+    return;
+  }
+
+  sbuf_append(&pm->pm_clock_buffer, src, write_len);
+  size_t bytes = pass_muxer_retime(pm, 0);
+  if (bytes) {
+    pass_muxer_write_ts_output(m, pm->pm_clock_buffer.sb_data, bytes);
+    sbuf_cut(&pm->pm_clock_buffer, bytes);
+  }
 }
 
 
@@ -1721,6 +1958,7 @@ pass_muxer_close(muxer_t *m)
 
   if (pm->pm_start_wait)
     pass_muxer_start_finish(pm, 0, "close");
+  pass_muxer_clock_flush(pm);
   if (pm->pm_start_degraded)
     m->m_errors++;
   if(pm->pm_spawn_pid > 0)
@@ -1751,6 +1989,7 @@ pass_muxer_destroy(muxer_t *m)
 
   if (pm->pm_ss)
     streaming_start_unref(pm->pm_ss);
+  sbuf_free(&pm->pm_clock_buffer);
 
   free(pm->pm_pid_map);
   free(pm->pm_pid_cc);
@@ -1797,6 +2036,7 @@ pass_muxer_create(const muxer_config_t *m_cfg,
   pm->pm_fd          = -1;
   pm->pm_ofd         = -1;
   pm->pm_spawn_pid   = -1;
+  pm->pm_clock_pcr   = PTS_UNSET;
 
   dvb_table_parse_init(&pm->pm_pat, "pass-pat", LS_TBL_PASS, DVB_PAT_PID,
                        DVB_PAT_BASE, DVB_PAT_MASK, pm);
