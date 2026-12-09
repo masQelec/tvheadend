@@ -661,7 +661,11 @@ parse_aac(parser_t *t, parser_es_t *st, const uint8_t *data,
     olddts = st->es_curdts;
     oldpts = st->es_curpts;
     hlen = parse_pes_header(t, st, data + 6, len - 6);
-    if (hlen >= 0 && st->es_buf.sb_ptr) {
+    if (st->es_buf.sb_err) {
+      /* Do not extrapolate a new PES from a damaged audio frame. */
+      sbuf_reset(&st->es_buf, 4000);
+      st->es_curdts = st->es_curpts = st->es_nextdts = PTS_UNSET;
+    } else if (hlen >= 0 && st->es_buf.sb_ptr) {
       st->es_curdts = olddts;
       st->es_curpts = oldpts;
     }
