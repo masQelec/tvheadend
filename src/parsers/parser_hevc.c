@@ -789,7 +789,7 @@ static int hvcc_add_nal_unit(uint8_t *nal_buf, uint32_t nal_size,
         goto end;
     }
 
-    ret = init_rbits(&bs, rbsp_buf, rbsp_size);
+    ret = init_rbits(&bs, rbsp_buf, rbsp_size * 8);
     if (ret < 0)
         goto end;
 
