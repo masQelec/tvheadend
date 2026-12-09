@@ -43,6 +43,9 @@ typedef struct http_priv {
   int64_t        last_media;
   int64_t        retry_at;
   int64_t        recovery_until;
+  int64_t        attempt_until;
+  int64_t        grace_at;
+  unsigned       retry_delay;
   int            paused;
   int            finite_end;
   int            recovering;
@@ -52,6 +55,7 @@ typedef struct http_priv {
   int            ts_aligned;
   int            ts_candidate;
   int            hls_seen;
+  int            hls_live;
   uint8_t        started;
   uint8_t        unpause;
   sbuf_t         m3u_sbuf;
@@ -95,8 +99,13 @@ iptv_http_schedule_retry(http_priv_t *hp, int64_t now)
 {
   if (!hp->recovery_until)
     hp->recovery_until = now + sec2mono(15);
-  if (!hp->retry_at)
-    hp->retry_at = now + sec2mono(5);
+  if (!hp->retry_at) {
+    if (hp->hls_live && now >= hp->recovery_until)
+      hp->retry_delay = MIN(hp->retry_delay * 2, 30);
+    else
+      hp->retry_delay = 5;
+    hp->retry_at = now + sec2mono(hp->retry_delay);
+  }
   hp->recovering = 1;
 }
 
@@ -112,8 +121,10 @@ iptv_http_finished(http_client_t *hc, int result)
             code, result);
     if (code == HTTP_STATUS_UNAUTHORIZED || code == HTTP_STATUS_FORBIDDEN)
       iptv_input_terminal(hp->mi, hp->im, SM_CODE_SOURCE_ACCESS);
-    else if (hp->finite_end || (code >= 400 && code < 500 &&
-                                code != 408 && code != 429))
+    else if (hp->finite_end ||
+             (code >= 400 && code < 500 && code != 408 && code != 429 &&
+              !(code == 404 && hp->hls_live && hp->hls_segment_pending &&
+                hc->hc_data_complete != iptv_http_complete_key)))
       iptv_input_terminal(hp->mi, hp->im, SM_CODE_NO_INPUT);
     else
       iptv_http_schedule_retry(hp, mclk());
@@ -139,8 +150,15 @@ iptv_http_get_url( http_priv_t *hp, htsmsg_t *m )
    * sequence sync
    */
   if (!hp->hls_url2) {
-    seq = htsmsg_get_s64_or_default(m, "media-sequence", -1);
+    seq = htsmsg_get_s64_or_default(m, "media-sequence",
+            htsmsg_get_s64_or_default(m, "targetduration", 0) > 0 ? 0 : -1);
     if (seq >= 0) {
+      int endlist = htsmsg_get_bool_or_default(m, "x-endlist", 0);
+      tvh_mutex_lock(&iptv_lock);
+      if (endlist && hp->hls_live && hp->recovering)
+        hp->recovery_until = mclk() + sec2mono(15);
+      hp->hls_live = !endlist;
+      tvh_mutex_unlock(&iptv_lock);
       hp->hls_url2 = 1;
       hp->hls_m3u = m;
       if (hp->hls_url == NULL && hp->hc->hc_url != NULL)
@@ -198,6 +216,7 @@ iptv_http_get_url( http_priv_t *hp, htsmsg_t *m )
           hp->hls_m3u = m;
           htsmsg_destroy(hp->hls_key);
           hp->hls_key = key;
+          hp->off = 0;
           hp->hls_segment_pending = 1;
         }
         return (char *)s;
@@ -698,8 +717,14 @@ url:
     if (hp->hls_m3u == m)
       m = NULL;
     if (url == NULL) {
-      tvherror(LS_IPTV, "m3u contents parsing failed");
-      result = -EINVAL;
+      if (!m && htsmsg_get_bool_or_default(hp->hls_m3u, "x-endlist", 0)) {
+        tvh_mutex_lock(&iptv_lock);
+        hp->finite_end = 1;
+        tvh_mutex_unlock(&iptv_lock);
+      } else {
+        tvhdebug(LS_IPTV, "HLS: playlist has no usable URI");
+        result = -EINVAL;
+      }
       goto end;
     }
     hp->hls_encrypted = 0;
@@ -903,6 +928,23 @@ iptv_http_open_client(http_priv_t *hp, const url_t *u)
 }
 
 static void
+iptv_http_recovery_grace(iptv_mux_t *im)
+{
+  mpegts_input_t *mi = im->mm_active->mmi_input;
+  service_t *svc;
+
+  tvh_mutex_lock(&mi->mi_output_lock);
+  LIST_FOREACH(svc, &im->mm_transports, s_active_link) {
+    if (svc->s_type != STYPE_STD)
+      continue;
+    tvh_mutex_lock(&svc->s_stream_mutex);
+    streaming_service_deliver(svc, streaming_msg_create_code(SMT_GRACE, 15));
+    tvh_mutex_unlock(&svc->s_stream_mutex);
+  }
+  tvh_mutex_unlock(&mi->mi_output_lock);
+}
+
+static void
 iptv_http_recovery_tick(void *aux)
 {
   http_priv_t *hp = aux;
@@ -923,14 +965,25 @@ iptv_http_recovery_tick(void *aux)
     iptv_http_schedule_retry(hp, now);
   }
 
-  if (hp->recovering && now >= hp->recovery_until) {
+  if (hp->recovering && hp->hls_live && now >= hp->grace_at) {
+    iptv_http_recovery_grace(im);
+    hp->grace_at = now + sec2mono(5);
+  }
+
+  if (hp->recovering && !hp->hls_live && now >= hp->recovery_until) {
     iptv_http_close_client(hp);
     iptv_input_terminal(hp->mi, im, SM_CODE_NO_INPUT);
     goto done;
   }
 
-  if (hp->retry_at && now >= hp->retry_at) {
+  if (hp->recovering && hp->hc && !hp->retry_at &&
+      now >= hp->attempt_until)
+    iptv_http_schedule_retry(hp, now);
+
+  if (hp->retry_at && hp->hc)
     iptv_http_close_client(hp);
+
+  if (hp->retry_at && now >= hp->retry_at) {
     /* Discard incomplete protocol state only after the old worker exits.
      * Preserve HLS sequence progress to avoid replaying completed segments. */
     sbuf_free(&hp->m3u_sbuf);
@@ -940,6 +993,8 @@ iptv_http_recovery_tick(void *aux)
     if (hp->segment_sbuf.sb_ptr)
       tvhinfo(LS_IPTV, "HLS: discarded incomplete segment bytes=%zu",
               (size_t)hp->segment_sbuf.sb_ptr);
+    if (hp->hls_segment_pending && !hp->segment_buffered && hp->off)
+      hp->hls_seq++;
     sbuf_free(&hp->segment_sbuf);
     sbuf_init(&hp->segment_sbuf);
     hp->segment_buffered = 0;
@@ -972,6 +1027,7 @@ iptv_http_recovery_tick(void *aux)
     im->im_pcr_pid = MPEGTS_PID_NONE;
     im->im_pcr_start = im->im_pcr_end = 0;
     hp->retry_at = 0;
+    hp->attempt_until = now + sec2mono(15);
     urlinit(&u);
     r = urlparse(im->mm_iptv_url_raw, &u);
     if (!r)
