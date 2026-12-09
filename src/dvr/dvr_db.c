@@ -1191,6 +1191,13 @@ dvr_entry_create(const char *uuid, htsmsg_t *conf, int clone)
 
   idnode_load(&de->de_id, conf);
 
+  /* Older records did not save categories. Only use an exact EPG match. */
+  if (uuid && !htsmsg_field_find(conf, "category") &&
+      de->de_bcast && de->de_bcast->category &&
+      de->de_bcast->channel == de->de_channel &&
+      de->de_bcast->start == de->de_start && de->de_bcast->stop == de->de_stop)
+    de->de_category = string_list_copy(de->de_bcast->category);
+
   /* Time the node was created. */
   if (!htsmsg_get_s64(conf, "create", &create)) {
       de->de_create = create;
@@ -1340,6 +1347,7 @@ dvr_entry_create_from_htsmsg(htsmsg_t *conf, epg_broadcast_t *e)
       htsmsg_add_str(conf, "uri", e->episodelink->uri);
     if (e->image)
       htsmsg_add_str(conf, "image", e->image);
+    string_list_serialize(e->category, conf, "category");
     genre = LIST_FIRST(&e->genre);
     if (genre)
       htsmsg_add_u32(conf, "content_type", genre->code / 16);
@@ -2307,6 +2315,7 @@ dvr_entry_dec_ref(dvr_entry_t *de)
   if (de->de_subtitle) lang_str_destroy(de->de_subtitle);
   if (de->de_summary) lang_str_destroy(de->de_summary);
   if (de->de_desc) lang_str_destroy(de->de_desc);
+  if (de->de_category) string_list_destroy(de->de_category);
   dvr_entry_assign_broadcast(de, NULL);
   free(de->de_channel_name);
   free(de->de_epnum.text);
@@ -2776,6 +2785,12 @@ static dvr_entry_t *_dvr_entry_update
     epg_genre_t *g = LIST_FIRST(&e->genre);
     if (g && (g->code / 16) != de->de_content_type) {
       de->de_content_type = g->code / 16;
+      save |= DVR_UPDATED_GENRE;
+    }
+    if (string_list_cmp(de->de_category, e->category)) {
+      if (de->de_category)
+        string_list_destroy(de->de_category);
+      de->de_category = e->category ? string_list_copy(e->category) : NULL;
       save |= DVR_UPDATED_GENRE;
     }
   }
@@ -4682,17 +4697,29 @@ dvr_entry_class_first_aired_get(void *o)
   return de && de->de_bcast ? &de->de_bcast->first_aired : &null;
 }
 
+static int
+dvr_entry_class_category_set(void *o, const void *v)
+{
+  dvr_entry_t *de = o;
+  string_list_t *category = v ? htsmsg_to_string_list(v) : NULL;
+  int changed = string_list_cmp(de->de_category, category) != 0;
+
+  if (changed) {
+    if (de->de_category)
+      string_list_destroy(de->de_category);
+    de->de_category = category;
+  } else if (category) {
+    string_list_destroy(category);
+  }
+  return changed;
+}
+
 static const void *
 dvr_entry_class_category_get(void *o)
 {
-  const dvr_entry_t *de = (dvr_entry_t *)o;
-  htsmsg_t *l;
-  if (de->de_bcast && de->de_bcast->category) {
-    l = string_list_to_htsmsg(de->de_bcast->category);
-  } else {
-    l = htsmsg_create_list();
-  }
-  return l;
+  const dvr_entry_t *de = o;
+  htsmsg_t *list = de->de_category ? string_list_to_htsmsg(de->de_category) : NULL;
+  return list ?: htsmsg_create_list();
 }
 
 static const void *
@@ -5337,7 +5364,8 @@ const idclass_t dvr_entry_class = {
       .name     = N_("Category"),
       .desc     = N_("Extra categories, typically from xmltv"),
       .get      = dvr_entry_class_category_get,
-      .opts     = PO_RDONLY | PO_NOSAVE | PO_NOUI
+      .set      = dvr_entry_class_category_set,
+      .opts     = PO_RDONLY | PO_NOUI
     },
     {
       .type     = PT_STR,

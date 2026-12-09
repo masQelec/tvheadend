@@ -1043,6 +1043,7 @@ htsp_build_dvrentry(htsp_connection_t *htsp, dvr_entry_t *de, const char *method
       u32 = DVR_PRIO_NORMAL;
     htsmsg_add_u32(out, "priority",    u32);
     htsmsg_add_u32(out, "contentType", de->de_content_type);
+    string_list_serialize(de->de_category, out, "category");
     htsmsg_add_u32(out, "ageRating", de->de_age_rating);
 
     //Only add the rating label fields if rating labels are enabled.
