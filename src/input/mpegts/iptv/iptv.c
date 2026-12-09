@@ -695,6 +695,16 @@ iptv_input_recv_packets ( iptv_mux_t *im, ssize_t len )
                                 MPEGTS_DATA_REMOVE_SCRAMBLED : 0, &pcr);
     if (pcr.pcr_first != PTS_UNSET && pcr.pcr_last != PTS_UNSET) {
       im->im_pcr_pid = pcr.pcr_pid;
+      if (im->im_pcr != PTS_UNSET) {
+        s64 = pts_diff(im->im_pcr_last, pcr.pcr_first);
+        if (s64 == PTS_UNSET)
+          s64 = pts_diff(pcr.pcr_first, im->im_pcr_last);
+        if (s64 > 10 * 90000) {
+          tvhdebug(LS_IPTV_PCR, "rebase IPTV pacing, PCR %"PRId64" to %"PRId64,
+                   im->im_pcr_last, pcr.pcr_first);
+          im->im_pcr = PTS_UNSET;
+        }
+      }
       if (im->im_pcr == PTS_UNSET) {
         s64 = pts_diff(pcr.pcr_first, pcr.pcr_last);
         if (s64 != PTS_UNSET) {
@@ -711,6 +721,7 @@ iptv_input_recv_packets ( iptv_mux_t *im, ssize_t len )
           tvhtrace(LS_IPTV_PCR, "last %"PRId64", time end %"PRId64, pcr.pcr_last, im->im_pcr_end);
         }
       }
+      im->im_pcr_last = pcr.pcr_last;
       if (iptv_input_pause_check(im)) {
         tvhtrace(LS_IPTV_PCR, "paused");
         return 1;

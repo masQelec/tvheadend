@@ -194,6 +194,7 @@ struct iptv_mux
   int                   im_terminal_queued; /* protected by iptv_lock */
 
   int64_t               im_pcr;
+  int64_t               im_pcr_last;
   int64_t               im_pcr_start;
   int64_t               im_pcr_end;
   uint16_t              im_pcr_pid;
